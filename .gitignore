@@ -1,0 +1,14 @@
+build/
+/scheduler
+/worker
+/client
+tests/bin/
+run/
+cache/
+cache_*/
+*.o
+*.d
+*.dSYM/
+.DS_Store
+.vscode/
+.idea/
