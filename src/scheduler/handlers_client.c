@@ -1,0 +1,199 @@
+/* handlers_client.c — everything a client can ask the scheduler. */
+#include "sched.h"
+#include "log.h"
+#include "sha1.h"
+#include "spec.h"
+#include "util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void send_submit_resp(conn_t *c, submit_result_t code, uint32_t id, const char *msg)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u8(&b, (uint8_t)code);
+    wb_u32(&b, id);
+    wb_str(&b, msg ? msg : "");
+    conn_send_wb(c, MSG_S_SUBMIT_RESP, &b);
+    wb_free(&b);
+}
+
+static void reply_todo(peer_t *p, const char *what)
+{
+    reply_error(p->conn, "'%s' is not implemented yet", what);
+}
+
+/* ------------------------------------------------------------------ */
+
+void on_client_hello(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    char user[64];
+    if (rb_str(&r, user, sizeof user) < 0 || !username_valid(user)) {
+        reply_error(p->conn, "invalid username (1-31 chars of A-Z a-z 0-9 _ - .)");
+        return; /* stay PEER_UNKNOWN; client may retry */
+    }
+    client_t *cl = calloc(1, sizeof *cl);
+    if (!cl) {
+        p->conn->closed = 1;
+        return;
+    }
+    str_copy(cl->user, sizeof cl->user, user);
+    p->kind = PEER_CLIENT;
+    p->client = cl;
+    /* Duplicate usernames are allowed: both sessions act as the same user. */
+
+    wbuf_t b;
+    wb_init(&b);
+    wb_str(&b, user);
+    conn_send_wb(p->conn, MSG_S_LOGIN_OK, &b);
+    wb_free(&b);
+    log_line("Client '%s' logged in from %s", user, p->addr);
+}
+
+/* ---- nodes (Section 3) ---- */
+static void on_nodes(peer_t *p)
+{
+    sbuf_t s;
+    sb_init(&s);
+    sb_printf(&s, "--- Cluster Status ---\n");
+    sb_printf(&s, "%-6s %-10s %-20s %-20s %-18s %s\n",
+              "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
+    for (int i = 0; i < g.nworkers; i++) {
+        worker_t *w = g.workers[i];
+        char c[32], ram[32], gpu[32];
+        snprintf(c, sizeof c, "%u / %u", w->cores_free, w->cores_total);
+        snprintf(ram, sizeof ram, "%u / %u", w->ram_free, w->ram_total);
+        snprintf(gpu, sizeof gpu, "%u / %u", w->gpu_free, w->gpu_total);
+        sb_printf(&s, "%-6d %-10s %-20s %-20s %-18s %u\n",
+                  w->id, worker_state_str(w->state), c, ram, gpu, w->njobs);
+    }
+    if (g.nworkers == 0)
+        sb_printf(&s, "(no workers registered)\n");
+    sb_printf(&s, "----------------------\n");
+    reply_textbuf(p->conn, s.s, s.len);
+    sb_free(&s);
+}
+
+/* ---- submit (Sections 3, 4A, 8, 12, 13) ---- */
+static void on_submit(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    job_spec_t sp;
+    if (spec_decode(&r, &sp) < 0) {
+        send_submit_resp(p->conn, SUBMIT_INVALID, 0, "malformed submit request");
+        return;
+    }
+
+    /* TODO(S12): if (sp.every_sec) -> register a cron template instead of a
+     *   job; reply SUBMIT_CRON_OK with the template id; return. */
+
+    /* TODO(S8): parse sp.depends_on ("1,2,g3"): resolve g<id> to the jobs
+     *   in that group *now*; reject unknown job/group ids with
+     *   SUBMIT_BAD_DEPENDENCY; start WAITING if any dependency isn't
+     *   COMPLETED yet (or CANCELLED right away if one already failed). */
+    job_state_t initial = JOB_QUEUED;
+
+    if (jobs_pending_count() >= JOB_QUEUE_CAPACITY) {
+        send_submit_resp(p->conn, SUBMIT_QUEUE_FULL, 0, "queue full");
+        log_line("Submit from %s rejected: QUEUE_FULL", p->client->user);
+        return;
+    }
+
+    job_t *j = job_create(p->client->user, &sp, initial);
+    if (!j) {
+        send_submit_resp(p->conn, SUBMIT_INVALID, 0, "out of memory");
+        return;
+    }
+
+    /* Section 13: if the scheduler can read the file, it ships it (by hash).
+     * Otherwise (bare name like "ls", or a typo) the worker runs it by name;
+     * a typo then ends as exit code 127 = "command not found" (5E). */
+    j->has_file = sha1_file_hex(sp.binary, j->sha1, &j->file_size) == 0;
+
+    char desc[PATH_MAX_LEN + 128];
+    spec_describe(&sp, desc, sizeof desc);
+    log_line("Job %d SUBMITTED by %s: %s%s", j->id, j->user, desc,
+             j->has_file ? "" : " [run by name, no transfer]");
+
+    send_submit_resp(p->conn, SUBMIT_OK, (uint32_t)j->id, "");
+    sched_request_pass();
+}
+
+/* ---- status (Sections 3, 5D, 14) ---- */
+static void on_status(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    uint32_t id = rb_u32(&r);
+    job_t *j = job_get((int)id);
+    if (r.err || !j) {
+        reply_error(p->conn, "no such job %u", id);
+        return;
+    }
+    sbuf_t s;
+    sb_init(&s);
+    sb_printf(&s, "[Job %d] Status: %s\n", j->id, job_state_str(j->state));
+    sb_printf(&s, "[Job %d] User: %s\n", j->id, j->user);
+    /* TODO(S5D): RUNNING -> current RAM / limit, page faults, CPU time;
+     *   finished -> peak RAM.
+     * TODO(S5E): FAILED -> diagnosis (j->reason).
+     * TODO(S14): latest checkpoint: number, size, age. */
+    if (j->worker_id > 0)
+        sb_printf(&s, "[Job %d] Assigned to: Worker %d\n", j->id, j->worker_id);
+    else
+        sb_printf(&s, "[Job %d] Assigned to: None\n", j->id);
+    reply_textbuf(p->conn, s.s, s.len);
+    sb_free(&s);
+}
+
+void handle_client_msg(peer_t *p, msg_t *m)
+{
+    switch (m->type) {
+    case MSG_C_NODES:
+        on_nodes(p);
+        break;
+    case MSG_C_SUBMIT:
+        on_submit(p, m);
+        break;
+    case MSG_C_STATUS:
+        on_status(p, m);
+        break;
+    case MSG_C_LOGS:
+        /* TODO(S6): send j->tail as LOG_DATA. If follow: remember
+         *   p->client->follow_job and forward new output as it arrives,
+         *   then LOG_END "-- Job N finished --" when the job ends.
+         *   Not following, or job already finished: LOG_DATA + LOG_END now.
+         *   Log: "Client 'mdot' following Job 4 logs". */
+        reply_todo(p, "logs");
+        break;
+    case MSG_C_LOGS_STOP:
+        /* TODO(S6): p->client->follow_job = 0 */
+        break;
+    case MSG_C_CANCEL:
+        /* TODO(S5C): QUEUED/WAITING -> CANCELLED; RUNNING -> MSG_S_KILL
+         *   (KILL_CANCEL) to its worker. Log "requested by <user>".
+         *   Decide: may a user cancel someone else's job? */
+        reply_todo(p, "cancel");
+        break;
+    case MSG_C_MIGRATE:
+        reply_todo(p, "migrate");          /* TODO(S14) */
+        break;
+    case MSG_C_CRONS:
+        reply_todo(p, "crons");            /* TODO(S12) */
+        break;
+    case MSG_C_CANCEL_CRON:
+        reply_todo(p, "cancel-cron");      /* TODO(S12) */
+        break;
+    case MSG_C_HELLO:
+        reply_error(p->conn, "already logged in as %s", p->client->user);
+        break;
+    default:
+        log_line("Client '%s' sent unexpected %s", p->client->user, msg_type_str(m->type));
+        break;
+    }
+}
