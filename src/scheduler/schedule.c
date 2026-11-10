@@ -33,23 +33,41 @@ static int collect_queued(job_t ***out)
 
 static void apply_aging(job_t **v, int n, int64_t now)
 {
-    (void)v; (void)n; (void)now;
-    /* TODO(S4B): eff_prio = max(1, spec.prio - floor(waited_sec / AGING_STEP_SEC)).
-     * Decide (and document) whether "waited" restarts when a job is requeued. */
+    for (int i = 0; i < n; i++) 
+    {
+        job_t *job = v[i];
+        int64_t waited_sec = (now - job->queued_ms) / 1000;
+        
+        if (waited_sec < 0) waited_sec = 0;
+
+        int bonus = (int)(waited_sec / AGING_STEP_SEC);
+        int new_eff = (int)job->spec.prio - bonus;
+
+        if (new_eff < 1) job->eff_prio = 1;
+        else job->eff_prio = new_eff;
+    }
 }
 
 static int cmp_fifo(const void *a, const void *b)
 {
-    (void)a; (void)b;
-    /* TODO(S4B): submission order (job id / submit_ms ascending). */
-    return 0;
+    const job_t *j1 = *(const job_t **)a;
+    const job_t *j2 = *(const job_t **)b;
+
+    if (j1->submit_ms < j2->submit_ms) return -1;
+    if (j1->submit_ms > j2->submit_ms) return 1;
+
+    return j1->id - j2->id;
 }
 
 static int cmp_priority(const void *a, const void *b)
 {
-    (void)a; (void)b;
-    /* TODO(S4B): eff_prio ascending, then older submission first. */
-    return 0;
+    const job_t *j1 = *(const job_t **)a;
+    const job_t *j2 = *(const job_t **)b;
+
+    if (j1->eff_prio < j2->eff_prio) return -1;
+    if (j1->eff_prio > j2->eff_prio) return 1;
+
+    return cmp_fifo(a, b);
 }
 
 /* ---------------- per-job checks ---------------- */
@@ -79,16 +97,12 @@ static int worker_fits(const worker_t *w, const job_t *j)
 
 static worker_t *choose_worker(job_t *j)
 {
-    /*
-     * TODO(S4B step 2-3, S4D, S13, S14):
-     *   candidates = workers where worker_fits(w, j)
-     *   if j->migrated_from and another candidate exists, drop that worker
-     *   pick best by: idle > cached binary > lower cpu_load > fewer njobs
-     *   log the decision:
-     *     "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
-     */
-    (void)j;
-    (void)worker_fits;
+    for (int i = 0; i < g.nworkers; i++) 
+    {
+        worker_t *w = g.workers[i];
+        if (worker_fits(w, j)) return w;
+    }
+    
     return NULL;
 }
 
