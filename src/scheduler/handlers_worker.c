@@ -86,14 +86,66 @@ void handle_worker_msg(peer_t *p, msg_t *m)
          *   client whose follow_job == job_id. */
         break;
     }
-    case MSG_W_JOB_DONE:
-        /* TODO(S4B/S5E): decode (see PROTOCOL.md), free the job's resources
-         *   on w, set COMPLETED / FAILED (+diagnosis) / or handle KILLED
-         *   according to why you killed it (cancel/preempt/migrate), send
-         *   the owner's [Event], end log-follows, trigger S8 dependents,
-         *   sched_request_pass(). */
-        log_line("TODO: JOB_DONE from worker %d not handled yet", w->id);
+    case MSG_W_JOB_DONE: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+
+        uint32_t job_id = rb_u32(&r);
+        uint8_t outcome = rb_u8(&r);
+        int32_t exit_code = rb_i32(&r);
+        int32_t sig = rb_i32(&r);
+        uint8_t kill_reason = rb_u8(&r);
+        char diag[256];
+        rb_str(&r, diag, sizeof diag);
+        uint64_t peak_rss = rb_u64(&r);
+
+        if (r.err) 
+        {
+            log_line("ERROR: Malformed MSG_W_JOB_DONE from Worker %d", w->id);
+            break;
+        }
+
+        (void)sig;
+        (void)kill_reason;
+
+        job_t *j = job_get((int)job_id);
+        if (!j) 
+        {
+            log_line("Worker %d reported unknown job %u done", w->id, job_id);
+            break;
+        }
+
+        if (j->state != JOB_RUNNING) 
+        {
+            log_line("WARNING: Worker %d reported Job %u done, but job is in state %s",
+            w->id, job_id, job_state_str(j->state));
+            break;
+        }
+
+        w->cores_free += j->spec.cores;
+        w->ram_free   += j->spec.ram_mb;
+        w->gpu_free   += j->spec.gpu;
+        if (w->njobs > 0) w->njobs--;
+
+        j->exit_code   = exit_code;
+        j->peak_rss_kb = peak_rss;
+        str_copy(j->reason, sizeof j->reason, diag);
+
+        if (outcome == OUTCOME_COMPLETED) 
+        {
+            job_set_state(j, JOB_COMPLETED, "exit 0");
+            notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
+        } 
+        
+        else 
+        {
+            job_set_state(j, JOB_FAILED, diag);
+            notify_user(j->user, "[Event] Job %d FAILED. Reason: %s.", j->id, diag);
+        }
+
+        sched_request_pass();
         break;
+    }
     case MSG_W_DRAIN:
         /* TODO(S9): worker_set_state(w, W_DRAINING, "drain requested locally");
          *   reply MSG_S_DRAIN_ACK. */

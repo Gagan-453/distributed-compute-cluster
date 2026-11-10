@@ -11,6 +11,7 @@
 #include "sched.h"
 #include "log.h"
 #include "util.h"
+#include "spec.h"
 
 #include <stdlib.h>
 
