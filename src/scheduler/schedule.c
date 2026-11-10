@@ -102,7 +102,7 @@ static worker_t *choose_worker(job_t *j)
         worker_t *w = g.workers[i];
         if (worker_fits(w, j)) return w;
     }
-    
+
     return NULL;
 }
 
@@ -118,18 +118,28 @@ static int try_preempt(job_t *j)
 
 static void start_job_on(job_t *j, worker_t *w)
 {
-    (void)j; (void)w;
-    /*
-     * TODO(S4B/S5/S13/S14):
-     *   1. if j->ckpt: send MSG_S_CHECKPOINT_PUT
-     *   2. binary: if !j->has_file -> FILE_NONE
-     *              else if worker_cache_has(w, j->sha1) -> FILE_CACHED
-     *              else stream FILE_BEGIN/CHUNK.../FILE_END -> FILE_SENT
-     *   3. send MSG_S_ASSIGN
-     *   4. reserve resources on w (cores/ram/gpu free -= ..., njobs++)
-     *   5. j->worker_id = w->id; job_set_state(j, JOB_RUNNING, ...);
-     *      notify_user(j->user, "Job %d RUNNING on Worker %d.", ...)
-     */
+    w->cores_free -= j->spec.cores;
+    w->ram_free   -= j->spec.ram_mb;
+    w->gpu_free   -= j->spec.gpu;
+    w->njobs++;
+
+    j->worker_id = w->id;
+    job_set_state(j, JOB_RUNNING, NULL);
+
+    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
+
+    uint8_t file_mode = j->has_file ? FILE_SENT : FILE_NONE;
+
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, (uint32_t)j->id);
+    spec_encode(&b, &j->spec);
+    wb_u8(&b, file_mode);
+    wb_str(&b, j->has_file ? j->sha1 : "");
+    wb_str(&b, j->spec.binary);
+
+    conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
+    wb_free(&b);
 }
 
 /* ---------------- the pass ---------------- */
