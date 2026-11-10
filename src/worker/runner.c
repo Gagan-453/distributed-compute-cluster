@@ -2,11 +2,15 @@
  * runner.c — starting, limiting, watching and killing job processes
  * (Section 5). Only fork() + execvp(); never system().
  */
+#define _GNU_SOURCE
 #include "worker.h"
 #include "log.h"
 #include "util.h"
+#include "wire.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
@@ -17,6 +21,15 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+
+#ifndef JOB_SETUP_FAILED
+#define JOB_SETUP_FAILED 125
+#endif
+
+#define POLL_BUDGET (64 * 1024)
 
 /* ---------------- slots ---------------- */
 
@@ -70,10 +83,23 @@ int slots_active(void)
  */
 int runner_start(job_slot_t *s, const char *cached_binary)
 {
-    /* Parent-side prep you may want here (before fork):
-     *   - look up "nobody" once: getpwnam("nobody") -> uid/gid
-     *   - TODO(S14): if s->pending_ckpt, it must end up in
-     *     <dir>/checkpoint/state before the job starts. */
+    // anything that may allocate is done before fork
+    int as_root = (geteuid() == 0);
+    uid_t nob_uid = 0;
+    gid_t nob_gid = 0;
+    if (as_root) {
+        struct passwd *pw = getpwnam("nobody");
+        if (!pw) {
+            log_line("Job %u: user 'nobody' not found, refusing to run", s->job_id);
+            return -1;
+        }
+        nob_uid = pw->pw_uid;
+        nob_gid = pw->pw_gid;
+    }
+    const char *base = strrchr(s->spec.binary, '/');
+    base = base ? base + 1 : s->spec.binary;
+
+    // TODO(S14): if s->pending_ckpt, write it to <dir>/checkpoint/state before the job starts
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -83,52 +109,89 @@ int runner_start(job_slot_t *s, const char *cached_binary)
 
     if (pid == 0) {
         /* ======================= CHILD ======================= */
-
-        /* Leave the worker's process group: otherwise Ctrl+C in the
-         * worker's terminal (= drain!) would also SIGINT every job.
-         * Bonus: kill(-pid, SIGKILL) now kills the job's whole group. */
-        setpgid(0, 0);
-
-        /* exec keeps ignored signals ignored: undo what the worker set. */
-        signal(SIGPIPE, SIG_DFL);
+        setpgid(0, 0); // own group: worker's Ctrl+C (drain) must not reach the job
+        signal(SIGPIPE, SIG_DFL); // ignored signals stay ignored across exec
         signal(SIGINT, SIG_DFL);
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
 
-        /* The spec's five steps, IN THIS ORDER (Section 5A):
-         *
-         * TODO 1. mkdir /tmp/osn_job_<id> (s->dir), chdir into it. If
-         *         cached_binary != NULL, copy it in (chmod 0755). Create
-         *         <dir>/checkpoint (OSN_CHECKPOINT_DIR, Section 14).
-         *         If root: chown -R the dir to nobody.
-         * TODO 2. If root: setgid(nobody_gid) THEN setuid(nobody_uid).
-         *         Check both return values; on failure _exit() without
-         *         exec (pick an exit code and diagnose it). Consider
-         *         setgroups(0, NULL) before setgid so root's supplementary
-         *         groups don't leak.
-         * TODO 3. setrlimit(RLIMIT_CPU, {time, time})
-         * TODO 4. setrlimit(RLIMIT_AS,  {ram*1024*1024, same})   (ignored on macOS)
-         * TODO 5. setrlimit(RLIMIT_NPROC, {JOB_NPROC_LIMIT, same})
-         *
-         * TODO 5B: open <dir>/output.log, dup2 onto STDOUT and STDERR.
-         *          Do this early enough that failures in later steps are
-         *          visible in the log. Close stdin (or point it at /dev/null).
-         */
+        // 1. private working directory
+        if (mkdir(s->dir, 0755) < 0 && errno != EEXIST)
+            child_die("mkdir job dir");
+        if (chdir(s->dir) < 0)
+            child_die("chdir");
+
+        // 5B: redirect output first so later failures show up in the log
+        int lfd = open("output.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd < 0)
+            child_die("open output.log");
+        if (dup2(lfd, STDOUT_FILENO) < 0 || dup2(lfd, STDERR_FILENO) < 0)
+            child_die("dup2 output.log");
+        if (lfd > STDERR_FILENO)
+            close(lfd);
+        int nfd = open("/dev/null", O_RDONLY); // job must not read the worker's stdin
+        if (nfd < 0 || dup2(nfd, STDIN_FILENO) < 0)
+            child_die("stdin");
+        if (nfd > STDERR_FILENO)
+            close(nfd);
+
+        if (mkdir("checkpoint", 0755) < 0 && errno != EEXIST)
+            child_die("mkdir checkpoint");
+        if (cached_binary && copy_file(cached_binary, base, 0755) < 0)
+            child_die("copy binary");
+
+        if (as_root) {
+            if (chown(".", nob_uid, nob_gid) < 0 ||
+                chown("checkpoint", nob_uid, nob_gid) < 0 ||
+                chown("output.log", nob_uid, nob_gid) < 0 ||
+                (cached_binary && chown(base, nob_uid, nob_gid) < 0))
+                child_die("chown");
+        }
+
+        // 2. drop privileges: groups, then gid, then uid
+        if (as_root) {
+            if (setgroups(0, NULL) < 0)
+                child_die("setgroups");
+            if (setgid(nob_gid) < 0)
+                child_die("setgid");
+            if (setuid(nob_uid) < 0)
+                child_die("setuid");
+            if (setuid(0) == 0) { // must not be able to get root back
+                errno = EPERM;
+                child_die("privilege drop");
+            }
+        }
+
+        // 3. CPU time: SIGXCPU at soft limit (soft == hard would send SIGKILL instead)
+        if (set_limit(RLIMIT_CPU, (rlim_t)s->spec.time_sec, (rlim_t)s->spec.time_sec + 1) < 0)
+            child_die("RLIMIT_CPU");
+
+        // 4. address space
+        rlim_t bytes = (rlim_t)s->spec.ram_mb * 1024 * 1024; // ADAPT: field name
+#ifdef __APPLE__
+        (void)set_limit(RLIMIT_AS, bytes, bytes); // not enforced on macOS; RSS checked in runner_enforce_limits
+#else
+        if (set_limit(RLIMIT_AS, bytes, bytes) < 0)
+            child_die("RLIMIT_AS");
+#endif
+
+        // 5. fork-bomb guard
+        if (set_limit(RLIMIT_NPROC, JOB_NPROC_LIMIT, JOB_NPROC_LIMIT) < 0)
+            child_die("RLIMIT_NPROC");
+
+        close_inherited_fds();
 
         char ckdir[PATH_MAX_LEN + 16];
         snprintf(ckdir, sizeof ckdir, "%s/checkpoint", s->dir);
         setenv("OSN_CHECKPOINT_DIR", ckdir, 1);
 
-        /* argv: [program, extra args..., NULL]. A copied binary must be
-         * run as "./name" — without a slash execvp() searches PATH. */
+        // a copied binary must be run as ./name, otherwise execvp searches PATH
         char prog[PATH_MAX_LEN + 4];
-        if (cached_binary) {
-            const char *base = strrchr(s->spec.binary, '/');
-            snprintf(prog, sizeof prog, "./%s", base ? base + 1 : s->spec.binary);
-        } else {
+        if (cached_binary)
+            snprintf(prog, sizeof prog, "./%s", base);
+        else
             str_copy(prog, sizeof prog, s->spec.binary);
-        }
         char *av[MAX_JOB_ARGS + 2];
         int ac = 0;
         av[ac++] = prog;
@@ -137,12 +200,12 @@ int runner_start(job_slot_t *s, const char *cached_binary)
         av[ac] = NULL;
 
         execvp(av[0], av);
-        /* Only reached if exec failed. 127 = "command not found" (5E). */
         fprintf(stderr, "exec %s: %s\n", av[0], strerror(errno));
-        _exit(127);
+        _exit(127); // command not found (5E)
     }
 
     /* ======================= PARENT ======================= */
+    setpgid(pid, pid); // set from both sides so kill(-pid) works immediately
     s->pid = pid;
     s->start_ms = now_ms();
     s->deadline_ms = s->start_ms + (int64_t)s->spec.time_sec * 1000;
