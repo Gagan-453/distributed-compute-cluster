@@ -6,7 +6,11 @@
 #include "worker.h"
 #include "util.h"
 
+#include <dirent.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 const char *cache_dir(void)
 {
@@ -30,19 +34,69 @@ int cache_init(void)
 
 int cache_list(char (*out)[SHA1_HEX_LEN + 1], int max)
 {
-    (void)out; (void)max;
-    /* TODO(S13): opendir(cache_dir()), take the sha1 out of each file name
-     *   (ignore *.part leftovers), fill out[], return the count. Called at
-     *   registration so a restarted worker reports what it still has. */
-    return 0;
+    if (!out || max <= 0)
+        return 0;
+    DIR *dir = opendir(cache_dir());
+    if (!dir)
+        return 0;
+
+    int count = 0;
+    struct dirent *dp;
+    while ((dp = readdir(dir)) != NULL && count < max) {
+        if (dp->d_name[0] == '.')
+            continue;
+        size_t len = strlen(dp->d_name);
+        /* Ignore .part files */
+        if (len > 5 && strcmp(dp->d_name + len - 5, ".part") == 0)
+            continue;
+        /* Look for .<40-hex-sha1> at the end */
+        if (len >= SHA1_HEX_LEN + 1 && dp->d_name[len - SHA1_HEX_LEN - 1] == '.') {
+            const char *hex = dp->d_name + len - SHA1_HEX_LEN;
+            int is_hex = 1;
+            for (int i = 0; i < SHA1_HEX_LEN; i++) {
+                char c = hex[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                    is_hex = 0;
+                    break;
+                }
+            }
+            if (is_hex) {
+                str_copy(out[count], SHA1_HEX_LEN + 1, hex);
+                count++;
+            }
+        }
+    }
+    closedir(dir);
+    return count;
 }
 
 int cache_lookup(const char *sha1, char *path_out, size_t n)
 {
-    (void)sha1; (void)path_out; (void)n;
-    /* TODO(S13): find the cached file for sha1; 0 + path if present, -1 if
-     *   not (-> MSG_W_CACHE_MISS). Mark it "used now" for LRU. */
-    return -1;
+    if (!sha1 || !*sha1)
+        return -1;
+    DIR *dir = opendir(cache_dir());
+    if (!dir)
+        return -1;
+
+    struct dirent *dp;
+    int found = 0;
+    while ((dp = readdir(dir)) != NULL) {
+        if (dp->d_name[0] == '.')
+            continue;
+        size_t len = strlen(dp->d_name);
+        if (len > 5 && strcmp(dp->d_name + len - 5, ".part") == 0)
+            continue;
+        if (len >= SHA1_HEX_LEN + 1 && dp->d_name[len - SHA1_HEX_LEN - 1] == '.') {
+            if (strcasecmp(dp->d_name + len - SHA1_HEX_LEN, sha1) == 0) {
+                if (path_out && n > 0)
+                    snprintf(path_out, n, "%s/%s", cache_dir(), dp->d_name);
+                found = 1;
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return found ? 0 : -1;
 }
 
 /*
