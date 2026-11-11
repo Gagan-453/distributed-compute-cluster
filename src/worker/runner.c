@@ -251,7 +251,7 @@ int runner_start(job_slot_t *s, const char *cached_binary)
             child_die("RLIMIT_CPU");
 
         // address space
-        rlim_t bytes = (rlim_t)s->spec.ram_mb * 1024 * 1024; // ADAPT: field name
+        rlim_t bytes = (rlim_t)s->spec.ram_mb * 1024 * 1024;
 #ifdef __APPLE__
         (void)set_limit(RLIMIT_AS, bytes, bytes); // not enforced on macOS; RSS checked in runner_enforce_limits
 #else
@@ -377,7 +377,7 @@ void runner_poll_output(void)
                 wb_init(&b);
                 wb_u32(&b, s->job_id);
                 wb_blob(&b, buf, (uint32_t)n);
-                int rc = b.err ? -1 : conn_send_wb(W.conn, MSG_W_JOB_OUTPUT, &b); // ADAPT: W.conn
+                int rc = b.err ? -1 : conn_send_wb(W.conn, MSG_W_JOB_OUTPUT, &b); 
                 wb_free(&b);
                 if (rc < 0)
                     break;
@@ -395,7 +395,7 @@ void runner_poll_output(void)
         int ok = !s->kill_reason && WIFEXITED(s->wstatus) && WEXITSTATUS(s->wstatus) == 0; // success = not killed and exit 0
         wbuf_t b;
         wb_init(&b);
-        wb_u32(&b, s->job_id); // ADAPT: payload must match PROTOCOL.md
+        wb_u32(&b, s->job_id); 
         wb_u8(&b, ok ? 1 : 0);
         wb_i32(&b, (int32_t)s->wstatus);
         wb_str(&b, reason);
@@ -420,8 +420,20 @@ void runner_kill(job_slot_t *s, int reason)
      */
 }
 
+/* Kill and clean up every job after losing the scheduler. */
 void runner_kill_all(void)
 {
-    /* TODO(S2B): after losing the scheduler, SIGKILL every job, reap it
-     *   (blocking waitpid is fine here), clean up its dir, release slots. */
+    for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
+        job_slot_t *s = &W.jobs[i];
+        if (!s->used)
+            continue;
+        if (s->pid && !s->exited) {
+            kill(-s->pid, SIGKILL); // whole process group
+            while (waitpid(s->pid, NULL, 0) < 0 && errno == EINTR) // blocking is fine: SIGKILL can't be ignored
+                ;
+            log_line("Job %u killed: lost connection to scheduler", s->job_id);
+        }
+        rm_job_dir(s->dir);
+        slot_release(s);
+    }
 }
