@@ -75,6 +75,72 @@ int slots_active(void)
     return n;
 }
 
+/* ---------------- helpers ---------------- */
+
+/* Child only: write the error to output.log and exit without running the job. */
+static void child_die(const char *what)
+{
+    fprintf(stderr, "[worker] job setup failed at %s: %s\n", what, strerror(errno));
+    _exit(JOB_SETUP_FAILED);
+}
+
+/* Copy src to dst and set its mode. */
+static int copy_file(const char *src, const char *dst, mode_t mode)
+{
+    int in = open(src, O_RDONLY);
+    if (in < 0)
+        return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    char buf[8192];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0) {
+        for (char *p = buf; n > 0;) {
+            ssize_t w = write(out, p, (size_t)n);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                close(in);
+                close(out);
+                return -1;
+            }
+            p += w;
+            n -= w;
+        }
+    }
+    close(in);
+    if (fchmod(out, mode) < 0) { // umask may have removed the x bits
+        close(out);
+        return -1;
+    }
+    return close(out);
+}
+
+/* setrlimit that never tries to raise the hard limit. */
+static int set_limit(int res, rlim_t soft, rlim_t hard)
+{
+    struct rlimit cur;
+    if (getrlimit(res, &cur) == 0 && cur.rlim_max != RLIM_INFINITY && hard > cur.rlim_max)
+        hard = cur.rlim_max;
+    if (soft > hard)
+        soft = hard;
+    struct rlimit rl = { .rlim_cur = soft, .rlim_max = hard };
+    return setrlimit(res, &rl);
+}
+
+/* Close every fd above stderr (e.g. the scheduler socket). */
+static void close_inherited_fds(void)
+{
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 4096)
+        max = 4096;
+    for (int fd = STDERR_FILENO + 1; fd < max; fd++)
+        close(fd);
+}
+
 /* ---------------- starting a job ---------------- */
 
 /*
@@ -99,7 +165,6 @@ int runner_start(job_slot_t *s, const char *cached_binary)
     const char *base = strrchr(s->spec.binary, '/');
     base = base ? base + 1 : s->spec.binary;
 
-    // TODO(S14): if s->pending_ckpt, write it to <dir>/checkpoint/state before the job starts
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -122,7 +187,7 @@ int runner_start(job_slot_t *s, const char *cached_binary)
         if (chdir(s->dir) < 0)
             child_die("chdir");
 
-        // 5B: redirect output first so later failures show up in the log
+        // redirect output first so later failures show up in the log
         int lfd = open("output.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lfd < 0)
             child_die("open output.log");
@@ -149,7 +214,7 @@ int runner_start(job_slot_t *s, const char *cached_binary)
                 child_die("chown");
         }
 
-        // 2. drop privileges: groups, then gid, then uid
+        // drop privileges: groups, then gid, then uid
         if (as_root) {
             if (setgroups(0, NULL) < 0)
                 child_die("setgroups");
@@ -163,11 +228,11 @@ int runner_start(job_slot_t *s, const char *cached_binary)
             }
         }
 
-        // 3. CPU time: SIGXCPU at soft limit (soft == hard would send SIGKILL instead)
+        // CPU time: SIGXCPU at soft limit (soft == hard would send SIGKILL instead)
         if (set_limit(RLIMIT_CPU, (rlim_t)s->spec.time_sec, (rlim_t)s->spec.time_sec + 1) < 0)
             child_die("RLIMIT_CPU");
 
-        // 4. address space
+        // address space
         rlim_t bytes = (rlim_t)s->spec.ram_mb * 1024 * 1024; // ADAPT: field name
 #ifdef __APPLE__
         (void)set_limit(RLIMIT_AS, bytes, bytes); // not enforced on macOS; RSS checked in runner_enforce_limits
@@ -176,7 +241,7 @@ int runner_start(job_slot_t *s, const char *cached_binary)
             child_die("RLIMIT_AS");
 #endif
 
-        // 5. fork-bomb guard
+        // fork-bomb guard
         if (set_limit(RLIMIT_NPROC, JOB_NPROC_LIMIT, JOB_NPROC_LIMIT) < 0)
             child_die("RLIMIT_NPROC");
 
@@ -226,23 +291,38 @@ void runner_reap(void)
         if (r == s->pid) {
             s->exited = 1;
             s->wstatus = st;
-            /* Don't report yet: runner_poll_output() sends the last bytes
-             * of output first, then JOB_DONE (Section 5B ordering). */
         }
     }
 }
 
 void runner_enforce_limits(int64_t now)
 {
-    (void)now;
-    /*
-     * TODO(S5A): for each running slot:
-     *   - now >= deadline_ms -> kill_reason = KILL_TIMEOUT; kill(-pid, SIGKILL)
-     *   - macOS only (#ifdef __APPLE__): RSS > ram -> KILL_MEMORY; SIGKILL
-     *   - TODO(S14): sigkill_at_ms set and passed -> SIGKILL (migrate grace over)
-     * Log "Job %u killed: <reason>" for each.
-     */
+    for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
+        job_slot_t *s = &W.jobs[i];
+        if (!s->used || !s->pid || s->exited || s->kill_reason) // kill_reason 0 = not killed yet
+            continue;
+
+        if (now >= s->deadline_ms) {
+            s->kill_reason = KILL_TIMEOUT;
+            kill(-s->pid, SIGKILL); // whole process group
+            log_line("Job %u killed: wall-clock timeout (%us)", s->job_id, s->spec.time_sec);
+            continue;
+        }
+
+#ifdef __APPLE__
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(s->pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) == (int)sizeof ti &&
+            ti.pti_resident_size > (uint64_t)s->spec.ram_mb * 1024 * 1024) {
+            s->kill_reason = KILL_MEMORY;
+            kill(-s->pid, SIGKILL);
+            log_line("Job %u killed: memory limit exceeded (%uMB)", s->job_id, s->spec.ram_mb);
+            continue;
+        }
+#endif
+
+    }
 }
+
 
 void runner_poll_output(void)
 {
