@@ -141,6 +141,24 @@ static void close_inherited_fds(void)
         close(fd);
 }
 
+/* nftw callback: delete one entry. */
+static int rm_cb(const char *p, const struct stat *sb, int flag, struct FTW *f)
+{
+    (void)sb;
+    (void)flag;
+    (void)f;
+    remove(p);
+    return 0;
+}
+
+/* rm -rf a job directory. */
+static void rm_job_dir(const char *dir)
+{
+    if (strncmp(dir, "/tmp/osn_job_", 13) != 0) // safety: only ever delete job dirs
+        return;
+    nftw(dir, rm_cb, 16, FTW_DEPTH | FTW_PHYS); // children first; don't follow symlinks
+}
+
 /* ---------------- starting a job ---------------- */
 
 /*
@@ -324,17 +342,71 @@ void runner_enforce_limits(int64_t now)
 }
 
 
+/* Send new output of every job; when a job is done and flushed, report and clean up. */
 void runner_poll_output(void)
 {
-    /*
-     * TODO(S5B/S6): for each slot with a pid:
-     *   - open out_path, lseek to out_sent, read what's new, send
-     *     MSG_W_JOB_OUTPUT (u32 job_id, blob) in <= FILE_CHUNK_SIZE pieces,
-     *     advance out_sent
-     *   - if s->exited and everything has been sent:
-     *       diagnose(s, ...); send MSG_W_JOB_DONE (PROTOCOL.md);
-     *       rm -rf s->dir (5A cleanup); slot_release(s)
-     */
+    static uint8_t buf[FILE_CHUNK_SIZE];
+
+    for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
+        job_slot_t *s = &W.jobs[i];
+        if (!s->used || !s->pid)
+            continue;
+
+        int was_exited = s->exited; // read before draining, so EOF really means all output sent
+        int at_eof = 0;
+
+        int fd = open(s->out_path, O_RDONLY);
+        if (fd < 0) {
+            if (errno != ENOENT)
+                continue;
+            at_eof = 1; // log not created yet, or child died before creating it
+        } else {
+            size_t sent = 0;
+            while (sent < POLL_BUDGET) { // cap per tick so heartbeats aren't starved
+                ssize_t n = pread(fd, buf, sizeof buf, (off_t)s->out_sent);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    break;
+                }
+                if (n == 0) {
+                    at_eof = 1;
+                    break;
+                }
+                wbuf_t b;
+                wb_init(&b);
+                wb_u32(&b, s->job_id);
+                wb_blob(&b, buf, (uint32_t)n);
+                int rc = b.err ? -1 : conn_send_wb(W.conn, MSG_W_JOB_OUTPUT, &b); // ADAPT: W.conn
+                wb_free(&b);
+                if (rc < 0)
+                    break;
+                s->out_sent += (uint64_t)n;
+                sent += (size_t)n;
+            }
+            close(fd);
+        }
+
+        if (!(was_exited && at_eof))
+            continue;
+
+        char reason[256];
+        diagnose(s, reason, sizeof reason);
+        int ok = !s->kill_reason && WIFEXITED(s->wstatus) && WEXITSTATUS(s->wstatus) == 0; // success = not killed and exit 0
+        wbuf_t b;
+        wb_init(&b);
+        wb_u32(&b, s->job_id); // ADAPT: payload must match PROTOCOL.md
+        wb_u8(&b, ok ? 1 : 0);
+        wb_i32(&b, (int32_t)s->wstatus);
+        wb_str(&b, reason);
+        if (!b.err)
+            conn_send_wb(W.conn, MSG_W_JOB_DONE, &b);
+        wb_free(&b);
+
+        log_line("Job %u %s: %s", s->job_id, ok ? "COMPLETED" : "FAILED", reason);
+        rm_job_dir(s->dir);
+        slot_release(s);
+    }
 }
 
 void runner_kill(job_slot_t *s, int reason)
