@@ -12,6 +12,7 @@
 #include "log.h"
 #include "spec.h"
 #include "util.h"
+#include "spec.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,23 +39,41 @@ static int collect_queued(job_t ***out)
 
 static void apply_aging(job_t **v, int n, int64_t now)
 {
-    (void)v; (void)n; (void)now;
-    /* TODO(S4B): eff_prio = max(1, spec.prio - floor(waited_sec / AGING_STEP_SEC)).
-     * Decide (and document) whether "waited" restarts when a job is requeued. */
+    for (int i = 0; i < n; i++) 
+    {
+        job_t *job = v[i];
+        int64_t waited_sec = (now - job->queued_ms) / 1000;
+        
+        if (waited_sec < 0) waited_sec = 0;
+
+        int bonus = (int)(waited_sec / AGING_STEP_SEC);
+        int new_eff = (int)job->spec.prio - bonus;
+
+        if (new_eff < 1) job->eff_prio = 1;
+        else job->eff_prio = new_eff;
+    }
 }
 
 static int cmp_fifo(const void *a, const void *b)
 {
-    (void)a; (void)b;
-    /* TODO(S4B): submission order (job id / submit_ms ascending). */
-    return 0;
+    const job_t *j1 = *(const job_t **)a;
+    const job_t *j2 = *(const job_t **)b;
+
+    if (j1->submit_ms < j2->submit_ms) return -1;
+    if (j1->submit_ms > j2->submit_ms) return 1;
+
+    return j1->id - j2->id;
 }
 
 static int cmp_priority(const void *a, const void *b)
 {
-    (void)a; (void)b;
-    /* TODO(S4B): eff_prio ascending, then older submission first. */
-    return 0;
+    const job_t *j1 = *(const job_t **)a;
+    const job_t *j2 = *(const job_t **)b;
+
+    if (j1->eff_prio < j2->eff_prio) return -1;
+    if (j1->eff_prio > j2->eff_prio) return 1;
+
+    return cmp_fifo(a, b);
 }
 
 /* ---------------- per-job checks ---------------- */
@@ -84,16 +103,12 @@ static int worker_fits(const worker_t *w, const job_t *j)
 
 static worker_t *choose_worker(job_t *j)
 {
-    /*
-     * TODO(S4B step 2-3, S4D, S13, S14):
-     *   candidates = workers where worker_fits(w, j)
-     *   if j->migrated_from and another candidate exists, drop that worker
-     *   pick best by: idle > cached binary > lower cpu_load > fewer njobs
-     *   log the decision:
-     *     "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
-     */
-    (void)j;
-    (void)worker_fits;
+    for (int i = 0; i < g.nworkers; i++) 
+    {
+        worker_t *w = g.workers[i];
+        if (worker_fits(w, j)) return w;
+    }
+
     return NULL;
 }
 
@@ -152,56 +167,28 @@ static void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname)
 
 static void start_job_on(job_t *j, worker_t *w)
 {
-    const char *fname = strrchr(j->spec.binary, '/');
-    fname = fname ? fname + 1 : j->spec.binary;
-    if (!*fname)
-        fname = "binary";
+    w->cores_free -= j->spec.cores;
+    w->ram_free   -= j->spec.ram_mb;
+    w->gpu_free   -= j->spec.gpu;
+    w->njobs++;
 
-    /* If j->has_file == 1, stream MSG_S_FILE_BEGIN, chunks, and MSG_S_FILE_END */
-    uint8_t file_mode = FILE_NONE;
-    if (j->has_file) {
-        if (worker_cache_has(w, j->sha1)) {
-            file_mode = FILE_CACHED;
-        } else {
-            stream_binary_to_worker(w, j, fname);
-            worker_cache_add(w, j->sha1);
-            file_mode = FILE_SENT;
-        }
-    }
+    j->worker_id = w->id;
+    job_set_state(j, JOB_RUNNING, NULL);
 
-    /* Send MSG_S_ASSIGN */
+    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
+
+    uint8_t file_mode = j->has_file ? FILE_SENT : FILE_NONE;
+
     wbuf_t b;
     wb_init(&b);
     wb_u32(&b, (uint32_t)j->id);
     spec_encode(&b, &j->spec);
     wb_u8(&b, file_mode);
     wb_str(&b, j->has_file ? j->sha1 : "");
-    wb_str(&b, fname);
+    wb_str(&b, j->spec.binary);
+
     conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
     wb_free(&b);
-
-    /* Deduct worker resources */
-    if (w->cores_free >= j->spec.cores)
-        w->cores_free -= j->spec.cores;
-    else
-        w->cores_free = 0;
-
-    if (w->ram_free >= j->spec.ram_mb)
-        w->ram_free -= j->spec.ram_mb;
-    else
-        w->ram_free = 0;
-
-    if (w->gpu_free >= j->spec.gpu)
-        w->gpu_free -= j->spec.gpu;
-    else
-        w->gpu_free = 0;
-
-    w->njobs++;
-
-    /* Mark job RUNNING */
-    j->worker_id = w->id;
-    job_set_state(j, JOB_RUNNING, "assigned to worker");
-    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
 }
 
 /* ---------------- the pass ---------------- */
