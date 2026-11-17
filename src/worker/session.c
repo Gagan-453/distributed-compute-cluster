@@ -140,6 +140,10 @@ static void handle_sched_msg(msg_t *m)
             log_line("Malformed ASSIGN");
             break;
         }
+        if (W.draining) {
+            log_line("Refusing ASSIGN for Job %u (draining)", job_id);
+            break;
+        }
         log_line("Job %u ASSIGNED (%s, file_mode=%u)", job_id, spec.binary, file_mode);
 
         job_slot_t *s = slot_alloc(job_id);
@@ -304,9 +308,16 @@ static void handle_sched_msg(msg_t *m)
         /* TODO(S14): keep the bytes in slot->pending_ckpt until ASSIGN;
          *   write them to <dir>/checkpoint/state before the job starts. */
         break;
-    case MSG_S_KILL:
-        /* TODO(S5C/S10/S14): u32 job_id, u8 reason -> runner_kill(s, reason) */
+    case MSG_S_KILL: {
+        uint32_t job_id = rb_u32(&r);
+        uint8_t reason = rb_u8(&r);
+        if (!r.err) {
+            job_slot_t *s = slot_find(job_id);
+            if (s)
+                runner_kill(s, (int)reason);
+        }
         break;
+    }
     case MSG_S_DRAIN_ACK:
         log_line("Scheduler acknowledged drain.");
         break;
