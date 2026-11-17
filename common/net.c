@@ -83,7 +83,6 @@ void sockaddr_to_str(const void *sa, char *out, size_t outsz)
     snprintf(out, outsz, "%s:%u", ip, ntohs(in->sin_port));
 }
 
-/* ------------------------------------------------------------------ */
 
 static void put32(uint8_t *p, uint32_t v)
 {
