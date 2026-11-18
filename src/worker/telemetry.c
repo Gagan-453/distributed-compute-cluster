@@ -8,6 +8,7 @@
 
 #ifdef __APPLE__
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <sys/proc_info.h>
 #endif
 
@@ -69,16 +70,24 @@ int proc_sample(pid_t pid, uint64_t *rss_kb, uint64_t *faults, uint64_t *cpu_ms)
     *faults = minflt + majflt;
     *cpu_ms = (uint64_t)(ut + st) * 1000 / (uint64_t)sysconf(_SC_CLK_TCK);
     return 0;
+
 #elif defined(__APPLE__)
-    /*
-     * TODO(S5D, macOS):
-     *   struct proc_taskinfo ti;
-     *   proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti)
-     *     ti.pti_resident_size (bytes), ti.pti_faults,
-     *     ti.pti_total_user + ti.pti_total_system (Mach absolute time units:
-     *     convert with mach_timebase_info on Apple Silicon!)
-     *   proc_pidinfo needs the same uid as the target, or root.
-     */
-#endif
+    struct proc_taskinfo ti;
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) != (int)sizeof ti)
+        return -1;   /* gone, or not allowed (needs same uid or root) */
+
+    // CPU times are in Mach ticks; on Apple Silicon 1 tick != 1 ns 
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0)
+        mach_timebase_info(&tb);
+    uint64_t ns = (ti.pti_total_user + ti.pti_total_system) * tb.numer / tb.denom;
+
+    *rss_kb = ti.pti_resident_size / 1024;
+    *faults = (uint64_t)ti.pti_faults;
+    *cpu_ms = ns / 1000000;
+    return 0;
+#else
+    (void)pid; (void)rss_kb; (void)faults; (void)cpu_ms;
     return -1;
+#endif
 }
