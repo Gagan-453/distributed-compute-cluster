@@ -180,9 +180,17 @@ int runner_start(job_slot_t *s, const char *cached_binary)
         nob_uid = pw->pw_uid;
         nob_gid = pw->pw_gid;
     }
+    char abs_bin[PATH_MAX_LEN];
+    if (cached_binary) {
+        if (!realpath(cached_binary, abs_bin)) {
+            log_line("Job %u: cached binary %s missing: %s",
+                     s->job_id, cached_binary, strerror(errno));
+            return -1;
+        }
+        cached_binary = abs_bin;
+    }
     const char *base = strrchr(s->spec.binary, '/');
     base = base ? base + 1 : s->spec.binary;
-
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -392,13 +400,25 @@ void runner_poll_output(void)
 
         char reason[256];
         diagnose(s, reason, sizeof reason);
-        int ok = !s->kill_reason && WIFEXITED(s->wstatus) && WEXITSTATUS(s->wstatus) == 0; // success = not killed and exit 0
+        
+        int ok = !s->kill_reason && WIFEXITED(s->wstatus) && WEXITSTATUS(s->wstatus) == 0;
+        uint8_t outcome;
+        if (s->kill_reason == KILL_CANCEL || s->kill_reason == KILL_PREEMPT ||
+            s->kill_reason == KILL_MIGRATE)
+            outcome = OUTCOME_KILLED;
+        else
+            outcome = ok ? OUTCOME_COMPLETED : OUTCOME_FAILED;
+        int32_t exit_code = WIFEXITED(s->wstatus) ? WEXITSTATUS(s->wstatus) : -1;
+        int32_t sig = WIFSIGNALED(s->wstatus) ? WTERMSIG(s->wstatus) : 0;
         wbuf_t b;
         wb_init(&b);
-        wb_u32(&b, s->job_id); 
-        wb_u8(&b, ok ? 1 : 0);
-        wb_i32(&b, (int32_t)s->wstatus);
+        wb_u32(&b, s->job_id);
+        wb_u8(&b, outcome);
+        wb_i32(&b, exit_code);
+        wb_i32(&b, sig);
+        wb_u8(&b, (uint8_t)s->kill_reason);
         wb_str(&b, reason);
+        wb_u64(&b, s->peak_rss_kb);
         if (!b.err)
             conn_send_wb(W.conn, MSG_W_JOB_DONE, &b);
         wb_free(&b);
