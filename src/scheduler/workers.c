@@ -169,12 +169,31 @@ void workers_check_heartbeats(int64_t now)
 void worker_connection_lost(worker_t *w)
 {
     log_line("Worker %d connection closed", w->id);
-    /*
-     * TODO(S4C / S9): a closed TCP connection is a strong signal.
-     *   - DRAINING worker that finished its jobs: a clean exit, nothing to
-     *     rescue. Mark it DEAD (or remove it from `nodes`) — your call.
-     *   - Otherwise: either declare it DEAD right away and rescue its jobs,
-     *     or leave it to the heartbeat timeout. Document which you chose.
-     *   Either way, w->conn becomes NULL after this returns: never send to it.
-     */
+
+    // Scenario A: Clean Exit
+    if (w->state == W_DRAINING) 
+    {
+        worker_set_state(w, W_DEAD, "drain complete");
+        return;
+    }
+
+    // Scenario B: Sudden Crash
+    if (w->state != W_DEAD) 
+    {
+        if (w->state == W_ALIVE) 
+        {
+            worker_set_state(w, W_SUSPECTED, "connection closed unexpectedly");
+
+            for (int k = 0; k < g.njobs; k++) 
+            {
+                job_t *j = g.jobs[k];
+                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
+                {
+                    notify_user(j->user, "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
+                }
+            }
+        }
+
+        w->last_hb_ms = now_ms() - (DEAD_AFTER_MISSES * HEARTBEAT_INTERVAL_MS);
+    }
 }
