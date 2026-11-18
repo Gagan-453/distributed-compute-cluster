@@ -83,9 +83,14 @@ static void send_heartbeat(void)
         job_slot_t *s = &W.jobs[i];
         if (!s->used || !s->pid)
             continue;
-        /* Section 5D: refresh live numbers. proc_sample() is a TODO. */
-        if (!s->exited)
+        // Section 5D: refresh live numbers.
+        if (!s->exited) {
             proc_sample(s->pid, &s->rss_kb, &s->page_faults, &s->cpu_ms);
+            log_line("Job %u: rss=%lluKB faults=%llu cpu=%llums", s->job_id,
+            (unsigned long long)s->rss_kb, (unsigned long long)s->page_faults,
+            (unsigned long long)s->cpu_ms);
+        }
+            
         if (s->rss_kb > s->peak_rss_kb)
             s->peak_rss_kb = s->rss_kb;
         wb_u32(&b, s->job_id);
