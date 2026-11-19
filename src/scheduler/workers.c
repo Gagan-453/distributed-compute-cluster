@@ -110,6 +110,9 @@ void workers_check_heartbeats(int64_t now)
 void worker_connection_lost(worker_t *w)
 {
     log_line("Worker %d connection closed", w->id);
+    if (w->state == W_DRAINING) {
+        worker_set_state(w, W_DEAD, "drained cleanly");
+    }
     /*
      * TODO(S4C / S9): a closed TCP connection is a strong signal.
      *   - DRAINING worker that finished its jobs: a clean exit, nothing to
@@ -118,4 +121,5 @@ void worker_connection_lost(worker_t *w)
      *     or leave it to the heartbeat timeout. Document which you chose.
      *   Either way, w->conn becomes NULL after this returns: never send to it.
      */
+    w->conn = NULL;
 }

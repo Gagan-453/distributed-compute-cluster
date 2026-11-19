@@ -25,7 +25,6 @@ static void reply_todo(peer_t *p, const char *what)
     reply_error(p->conn, "'%s' is not implemented yet", what);
 }
 
-/* ------------------------------------------------------------------ */
 
 void on_client_hello(peer_t *p, msg_t *m)
 {
@@ -54,7 +53,7 @@ void on_client_hello(peer_t *p, msg_t *m)
     log_line("Client '%s' logged in from %s", user, p->addr);
 }
 
-/* ---- nodes (Section 3) ---- */
+/* nodes (Section 3) */
 static void on_nodes(peer_t *p)
 {
     sbuf_t s;
@@ -78,7 +77,7 @@ static void on_nodes(peer_t *p)
     sb_free(&s);
 }
 
-/* ---- submit (Sections 3, 4A, 8, 12, 13) ---- */
+/* submit (Sections 3, 4A, 8, 12, 13)  */
 static void on_submit(peer_t *p, msg_t *m)
 {
     rbuf_t r;
@@ -151,6 +150,118 @@ static void on_status(peer_t *p, msg_t *m)
     sb_free(&s);
 }
 
+static void on_logs(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    uint32_t id = rb_u32(&r);
+    uint8_t follow = rb_u8(&r);
+    if (r.err) {
+        reply_error(p->conn, "malformed logs request");
+        return;
+    }
+    job_t *j = job_get((int)id);
+    if (!j) {
+        reply_error(p->conn, "no such job %u", id);
+        return;
+    }
+
+    if (j->tail && j->tail_len > 0) {
+        wbuf_t b;
+        wb_init(&b);
+        wb_u32(&b, id);
+        wb_blob(&b, j->tail, (uint32_t)j->tail_len);
+        conn_send_wb(p->conn, MSG_S_LOG_DATA, &b);
+        wb_free(&b);
+    }
+
+    int finished = (j->state == JOB_COMPLETED || j->state == JOB_FAILED ||
+                    j->state == JOB_CANCELLED || j->state == JOB_FAILED_PERMANENT);
+
+    if (follow && !finished) {
+        p->client->follow_job = (int)id;
+        log_line("Client '%s' following Job %u logs", p->client->user, id);
+    } else {
+        char footer[128];
+        if (finished)
+            snprintf(footer, sizeof footer, "-- Job %u finished --", id);
+        else
+            footer[0] = '\0';
+
+        wbuf_t b;
+        wb_init(&b);
+        wb_u32(&b, id);
+        wb_str(&b, footer);
+        conn_send_wb(p->conn, MSG_S_LOG_END, &b);
+        wb_free(&b);
+    }
+}
+
+// cancel
+static void on_cancel(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    uint32_t id = rb_u32(&r);
+    if (r.err) {
+        reply_error(p->conn, "malformed cancel request");
+        return;
+    }
+    job_t *j = job_get((int)id);
+    if (!j) {
+        reply_error(p->conn, "no such job %u", id);
+        return;
+    }
+    if (j->state == JOB_COMPLETED || j->state == JOB_FAILED ||
+        j->state == JOB_CANCELLED || j->state == JOB_FAILED_PERMANENT) {
+        reply_error(p->conn, "job %u already %s", id, job_state_str(j->state));
+        return;
+    }
+
+    str_copy(j->cancel_user, sizeof j->cancel_user, p->client->user);
+
+    if (j->state == JOB_QUEUED || j->state == JOB_WAITING) {
+        job_state_t from = j->state;
+        char detail[128];
+        snprintf(detail, sizeof detail, "requested by %s", p->client->user);
+        job_set_state(j, JOB_CANCELLED, detail);
+        notify_user(j->user, "[Event] Job %d %s -> CANCELLED (requested by %s).",
+                    j->id, job_state_str(from), p->client->user);
+        char footer[128];
+        snprintf(footer, sizeof footer, "-- Job %u finished --", id);
+        notify_log_end(j->id, footer);
+        reply_text(p->conn, "Job %u cancelled\n", id);
+        sched_request_pass();
+        return;
+    }
+
+    if (j->state == JOB_RUNNING) {
+        worker_t *w = worker_get(j->worker_id);
+        if (w && w->conn && !w->conn->closed) {
+            log_line("Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",
+                     j->id, p->client->user);
+            wbuf_t b;
+            wb_init(&b);
+            wb_u32(&b, j->id);
+            wb_u8(&b, (uint8_t)KILL_CANCEL);
+            conn_send_wb(w->conn, MSG_S_KILL, &b);
+            wb_free(&b);
+        } else {
+            job_set_state(j, JOB_CANCELLED, "requested by user, worker unavailable");
+            notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED (requested by %s).",
+                        j->id, p->client->user);
+            char footer[128];
+            snprintf(footer, sizeof footer, "-- Job %u finished --", id);
+            notify_log_end(j->id, footer);
+            sched_request_pass();
+        }
+        reply_text(p->conn, "Job %u cancelled\n", id);
+        return;
+    }
+
+    reply_error(p->conn, "cannot cancel job %u in state %s", id, job_state_str(j->state));
+}
+
 void handle_client_msg(peer_t *p, msg_t *m)
 {
     switch (m->type) {
@@ -164,21 +275,14 @@ void handle_client_msg(peer_t *p, msg_t *m)
         on_status(p, m);
         break;
     case MSG_C_LOGS:
-        /* TODO(S6): send j->tail as LOG_DATA. If follow: remember
-         *   p->client->follow_job and forward new output as it arrives,
-         *   then LOG_END "-- Job N finished --" when the job ends.
-         *   Not following, or job already finished: LOG_DATA + LOG_END now.
-         *   Log: "Client 'mdot' following Job 4 logs". */
-        reply_todo(p, "logs");
+        on_logs(p, m);
         break;
     case MSG_C_LOGS_STOP:
-        /* TODO(S6): p->client->follow_job = 0 */
+        if (p->client)
+            p->client->follow_job = 0;
         break;
     case MSG_C_CANCEL:
-        /* TODO(S5C): QUEUED/WAITING -> CANCELLED; RUNNING -> MSG_S_KILL
-         *   (KILL_CANCEL) to its worker. Log "requested by <user>".
-         *   Decide: may a user cancel someone else's job? */
-        reply_todo(p, "cancel");
+        on_cancel(p, m);
         break;
     case MSG_C_MIGRATE:
         reply_todo(p, "migrate");          /* TODO(S14) */

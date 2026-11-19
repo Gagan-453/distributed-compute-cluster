@@ -118,14 +118,14 @@ static void handle_stdin_line(const char *line)
 {
     if (!strcmp(line, "drain"))
         begin_drain("locally");
-    else if (!strcmp(line, "help"))
-        printf("commands: drain, help\n");
-    else if (line[0])
-        printf("unknown command '%s' (try: drain)\n", line);
-    else if (!strncmp(line, "kill ", 5)) { 
+    else if (!strncmp(line, "kill ", 5)) {
         job_slot_t *s = slot_find((uint32_t)atoi(line + 5));
-        if (s) runner_kill(s, KILL_CANCEL);
-    }
+        if (s)
+            runner_kill(s, KILL_CANCEL);
+    } else if (!strcmp(line, "help"))
+        printf("commands: drain, kill <job_id>, help\n");
+    else if (line[0])
+        printf("unknown command '%s' (try: drain, kill <job_id>, help)\n", line);
     if (isatty(STDIN_FILENO)) {
         printf("worker> ");
         fflush(stdout);
@@ -147,6 +147,10 @@ static void handle_sched_msg(msg_t *m)
         rb_str(&r, fname, sizeof fname);
         if (r.err) {
             log_line("Malformed ASSIGN");
+            break;
+        }
+        if (W.draining) {
+            log_line("Refusing ASSIGN for Job %u (draining)", job_id);
             break;
         }
         log_line("Job %u ASSIGNED (%s, file_mode=%u)", job_id, spec.binary, file_mode);
