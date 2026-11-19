@@ -71,6 +71,9 @@ void diagnose(const job_slot_t *s, char *out, size_t n)
             snprintf(out, n, "Completed successfully");
         } else if (code == 127) {
             snprintf(out, n, "Exited with code 127 (command not found)");
+        } else if (code == JOB_SETUP_FAILED) {
+            snprintf(out, n, "Exited with code %d (job setup failed on worker, see job output)",
+                     JOB_SETUP_FAILED);
         } else {
             snprintf(out, n, "Exited with code %d", code);
         }

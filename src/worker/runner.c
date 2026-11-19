@@ -25,10 +25,6 @@
 #include <libproc.h>
 #endif
 
-#ifndef JOB_SETUP_FAILED
-#define JOB_SETUP_FAILED 125
-#endif
-
 #define POLL_BUDGET (64 * 1024)
 
 /* ---------------- slots ---------------- */
@@ -360,7 +356,13 @@ void runner_poll_output(void)
         if (!s->used || !s->pid)
             continue;
 
-        int was_exited = s->exited; // read before draining, so EOF really means all output sent
+        // sample every 500 ms so a short spike still counts to the peak 
+        if (!s->exited &&
+            proc_sample(s->pid, &s->rss_kb, &s->page_faults, &s->cpu_ms) == 0 &&
+            s->rss_kb > s->peak_rss_kb)
+            s->peak_rss_kb = s->rss_kb;
+
+        int was_exited = s->exited;
         int at_eof = 0;
 
         int fd = open(s->out_path, O_RDONLY);
@@ -423,7 +425,7 @@ void runner_poll_output(void)
             conn_send_wb(W.conn, MSG_W_JOB_DONE, &b);
         wb_free(&b);
 
-        log_line("Job %u %s: %s", s->job_id, ok ? "COMPLETED" : "FAILED", reason);
+        log_line("Job %u %s: %s (peak RAM %llu KB)", s->job_id, ok ? "COMPLETED" : "FAILED", reason, (unsigned long long)s->peak_rss_kb);
         rm_job_dir(s->dir);
         slot_release(s);
     }
