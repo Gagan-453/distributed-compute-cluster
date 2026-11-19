@@ -122,6 +122,10 @@ static void handle_stdin_line(const char *line)
         printf("commands: drain, help\n");
     else if (line[0])
         printf("unknown command '%s' (try: drain)\n", line);
+    else if (!strncmp(line, "kill ", 5)) { 
+        job_slot_t *s = slot_find((uint32_t)atoi(line + 5));
+        if (s) runner_kill(s, KILL_CANCEL);
+    }
     if (isatty(STDIN_FILENO)) {
         printf("worker> ");
         fflush(stdout);
@@ -309,9 +313,25 @@ static void handle_sched_msg(msg_t *m)
         /* TODO(S14): keep the bytes in slot->pending_ckpt until ASSIGN;
          *   write them to <dir>/checkpoint/state before the job starts. */
         break;
-    case MSG_S_KILL:
-        /* TODO(S5C/S10/S14): u32 job_id, u8 reason -> runner_kill(s, reason) */
+    case MSG_S_KILL: {
+        uint32_t job_id = rb_u32(&r);
+        uint8_t reason = rb_u8(&r);
+        if (r.err) {
+            log_line("Malformed KILL");
+            break;
+        }
+        if (reason != KILL_CANCEL && reason != KILL_PREEMPT && reason != KILL_MIGRATE) {
+            log_line("KILL for Job %u with unknown reason %u", job_id, reason);
+            break;
+        }
+        job_slot_t *s = slot_find(job_id);
+        if (!s || !s->pid) {
+            log_line("KILL for Job %u, but it isn't running here", job_id);
+            break;
+        }
+        runner_kill(s, reason);
         break;
+    }
     case MSG_S_DRAIN_ACK:
         log_line("Scheduler acknowledged drain.");
         break;

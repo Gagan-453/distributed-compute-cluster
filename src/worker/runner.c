@@ -429,15 +429,25 @@ void runner_poll_output(void)
     }
 }
 
+/*
+ * Kill a job because the scheduler asked (cancel / preempt / migrate).
+ * runner_reap() collects it with waitpid(), then runner_poll_output()
+ * sends the last output and JOB_DONE with OUTCOME_KILLED.
+ */
 void runner_kill(job_slot_t *s, int reason)
 {
-    (void)s; (void)reason;
-    /*
-     * TODO(S5C/S10/S14):
-     *   s->kill_reason = reason;
-     *   KILL_CANCEL / KILL_PREEMPT: kill(-s->pid, SIGKILL)  (reaped by runner_reap)
-     *   KILL_MIGRATE: kill(-s->pid, SIGTERM); s->sigkill_at_ms = now + MIGRATE_GRACE_MS
-     */
+    if (!s || !s->pid || s->exited || s->kill_reason) return;   /* not started, already dead, or already being killed */
+
+    s->kill_reason = reason;
+    if (reason == KILL_MIGRATE){
+        kill(-s->pid, SIGTERM);
+        s->sigkill_at_ms = now_ms() + MIGRATE_GRACE_MS;
+        log_line("Job %u sent SIGTERM (migrate), SIGKILL in %d ms", s->job_id, MIGRATE_GRACE_MS);
+    } else {
+        kill(-s->pid, SIGKILL);   /* whole process group */
+        log_line("Job %u killed (%s)", s->job_id,
+                 reason == KILL_PREEMPT ? "preempted" : "cancelled");
+    }
 }
 
 /* Kill and clean up every job after losing the scheduler. */
