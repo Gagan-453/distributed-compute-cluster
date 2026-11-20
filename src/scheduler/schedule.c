@@ -110,10 +110,51 @@ static worker_t *choose_worker(job_t *j)
      * log the decision:
      *   "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
      */
-    for (int i = 0; i < g.nworkers; i++) 
-    {
+    worker_t *best = NULL;
+    worker_t *runner_up = NULL;
+
+    for (int i = 0; i < g.nworkers; i++) {
         worker_t *w = g.workers[i];
-        if (worker_fits(w, j)) return w;
+
+        if (!worker_fits(w, j)) continue;
+
+        if (!best) {
+            best = w;
+            continue;
+        }
+
+        int w_is_better = 0;
+
+        if (w->cpu_load < best->cpu_load) {
+            w_is_better = 1;
+        }
+        else if (w->cpu_load == best->cpu_load) {
+            if (w->njobs < best->njobs){
+                w_is_better = 1;
+            }
+        }
+
+        if (w_is_better) {
+            runner_up = best;
+            best = w;
+        }
+        else {
+            if (!runner_up) {
+                runner_up = w;
+            }
+        }
+    }
+
+    if (best) {
+        if (runner_up) {
+            log_line("Job %d -> Worker %d (chosen over %d: CPU %u%% vs %u%%)",
+                     j->id, best->id, runner_up->id, best->cpu_load, runner_up->cpu_load);
+        }
+        else {
+            log_line("Job %d -> Worker %d (CPU %u%%)", j->id, best->id, best->cpu_load);
+        }
+
+        return best;
     }
 
     return NULL;

@@ -61,7 +61,11 @@ static void on_heartbeat(worker_t *w, msg_t *m)
     }
     w->last_hb_ms = now_ms();
     w->missed = 0;
-    /* TODO(S4C): SUSPECTED -> ALIVE when a heartbeat arrives (not DRAINING/DEAD). */
+    
+    if (w->state == W_SUSPECTED)
+    {
+        worker_set_state(w,W_ALIVE,"heartbeat received");
+    }
     sched_request_pass();
 }
 
