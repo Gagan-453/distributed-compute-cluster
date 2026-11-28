@@ -88,14 +88,140 @@ static void on_submit(peer_t *p, msg_t *m)
         return;
     }
 
-    /* TODO(S12): if (sp.every_sec) -> register a cron template instead of a
-     *   job; reply SUBMIT_CRON_OK with the template id; return. */
+    /* Section 12: -every SEC => register a cron template. */
+    if (sp.every_sec > 0) {
+        /* Grow the cron table if needed. */
+        if (g.ncrons == g.cap_crons) {
+            int nc = g.cap_crons ? g.cap_crons * 2 : 16;
+            cron_tmpl_t **nt = realloc(g.crons, (size_t)nc * sizeof *nt);
+            if (!nt) {
+                send_submit_resp(p->conn, SUBMIT_INVALID, 0, "out of memory");
+                return;
+            }
+            g.crons = nt;
+            g.cap_crons = nc;
+        }
 
-    /* TODO(S8): parse sp.depends_on ("1,2,g3"): resolve g<id> to the jobs
-     *   in that group *now*; reject unknown job/group ids with
-     *   SUBMIT_BAD_DEPENDENCY; start WAITING if any dependency isn't
-     *   COMPLETED yet (or CANCELLED right away if one already failed). */
+        cron_tmpl_t *t = calloc(1, sizeof *t);
+        if (!t) {
+            send_submit_resp(p->conn, SUBMIT_INVALID, 0, "out of memory");
+            return;
+        }
+        t->id   = g.ncrons + 1;          /* 1-based template IDs */
+        str_copy(t->user, sizeof t->user, p->client->user);
+        t->spec = sp;
+        t->runs = 0;
+        t->cancelled = 0;
+        /* Fire the first copy immediately (next_ms = 0 <= now always). */
+        t->next_ms = 0;
+
+        g.crons[g.ncrons++] = t;
+
+        log_line("Cron template %d registered by %s (every %u s, binary=%s)",
+                 t->id, t->user, sp.every_sec, sp.binary);
+        send_submit_resp(p->conn, SUBMIT_CRON_OK, (uint32_t)t->id, "");
+
+        /* Trigger the first injection immediately. */
+        cron_tick(0);
+        return;
+    }
+
+    int deps[MAX_DEPS];
+    int ndeps = 0;
     job_state_t initial = JOB_QUEUED;
+    char wait_msg[128] = "";
+
+    if (sp.depends_on[0]) {
+        char copy[DEPSPEC_LEN];
+        str_copy(copy, sizeof copy, sp.depends_on);
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (!*tok) continue;
+
+            if (tok[0] == 'g') {
+                uint32_t gid = 0;
+                if (parse_u32(tok + 1, &gid) != 0 || gid == 0) {
+                    send_submit_resp(p->conn, SUBMIT_BAD_DEPENDENCY, 0, "invalid group syntax");
+                    return;
+                }
+                int group_found = 0;
+                for (int i = 0; i < g.njobs; i++) {
+                    job_t *gj = g.jobs[i];
+                    if (gj->spec.group == gid) {
+                        group_found = 1;
+                        if (ndeps < MAX_DEPS) {
+                            int dup = 0;
+                            for (int k = 0; k < ndeps; k++) {
+                                if (deps[k] == gj->id) { dup = 1; break; }
+                            }
+                            if (!dup) deps[ndeps++] = gj->id;
+                        }
+                    }
+                }
+                if (!group_found) {
+                    send_submit_resp(p->conn, SUBMIT_BAD_DEPENDENCY, 0, "unknown group id");
+                    return;
+                }
+            } else {
+                uint32_t jid = 0;
+                if (parse_u32(tok, &jid) != 0 || jid == 0) {
+                    send_submit_resp(p->conn, SUBMIT_BAD_DEPENDENCY, 0, "invalid job id");
+                    return;
+                }
+                job_t *dj = job_get((int)jid);
+                if (!dj) {
+                    send_submit_resp(p->conn, SUBMIT_BAD_DEPENDENCY, 0, "unknown job id");
+                    return;
+                }
+                if (ndeps < MAX_DEPS) {
+                    int dup = 0;
+                    for (int k = 0; k < ndeps; k++) {
+                        if (deps[k] == (int)jid) { dup = 1; break; }
+                    }
+                    if (!dup) deps[ndeps++] = (int)jid;
+                }
+            }
+        }
+
+        int any_failed = 0;
+        int all_completed = 1;
+        for (int k = 0; k < ndeps; k++) {
+            job_t *dj = job_get(deps[k]);
+            if (dj) {
+                if (dj->state == JOB_FAILED || dj->state == JOB_FAILED_PERMANENT || dj->state == JOB_CANCELLED)
+                    any_failed = 1;
+                if (dj->state != JOB_COMPLETED)
+                    all_completed = 0;
+            }
+        }
+
+        if (any_failed) {
+            initial = JOB_CANCELLED;
+        } else if (!all_completed) {
+            initial = JOB_WAITING;
+            sbuf_t sb;
+            sb_init(&sb);
+            sb_printf(&sb, "(WAITING on Job");
+            int c = 0;
+            for (int k = 0; k < ndeps; k++) {
+                job_t *dj = job_get(deps[k]);
+                if (dj && dj->state != JOB_COMPLETED) {
+                    sb_printf(&sb, "%s %d", c > 0 ? "," : "", dj->id);
+                    c++;
+                    if (c >= 3 && k + 1 < ndeps) {
+                        sb_printf(&sb, "...");
+                        break;
+                    }
+                }
+            }
+            sb_printf(&sb, ")");
+            str_copy(wait_msg, sizeof wait_msg, sb.s);
+            sb_free(&sb);
+        } else {
+            initial = JOB_QUEUED;
+        }
+    }
 
     if (jobs_pending_count() >= JOB_QUEUE_CAPACITY) {
         send_submit_resp(p->conn, SUBMIT_QUEUE_FULL, 0, "queue full");
@@ -109,6 +235,9 @@ static void on_submit(peer_t *p, msg_t *m)
         return;
     }
 
+    j->ndeps = ndeps;
+    memcpy(j->deps, deps, (size_t)ndeps * sizeof(int));
+
     /* Section 13: if the scheduler can read the file, it ships it (by hash).
      * Otherwise (bare name like "ls", or a typo) the worker runs it by name;
      * a typo then ends as exit code 127 = "command not found" (5E). */
@@ -116,11 +245,18 @@ static void on_submit(peer_t *p, msg_t *m)
 
     char desc[PATH_MAX_LEN + 128];
     spec_describe(&sp, desc, sizeof desc);
-    log_line("Job %d SUBMITTED by %s: %s%s", j->id, j->user, desc,
-             j->has_file ? "" : " [run by name, no transfer]");
+    log_line("Job %d SUBMITTED by %s: %s%s%s%s", j->id, j->user, desc,
+             j->has_file ? "" : " [run by name, no transfer]",
+             initial == JOB_WAITING ? " [WAITING on dependencies]" : "",
+             initial == JOB_CANCELLED ? " [CANCELLED: dependency failed]" : "");
 
-    send_submit_resp(p->conn, SUBMIT_OK, (uint32_t)j->id, "");
-    sched_request_pass();
+    if (initial == JOB_CANCELLED) {
+        notify_user(j->user, "[Event] Job %d WAITING -> CANCELLED (dependency failed).", j->id);
+        send_submit_resp(p->conn, SUBMIT_OK, (uint32_t)j->id, "(CANCELLED immediately: dependency failed)");
+    } else {
+        send_submit_resp(p->conn, SUBMIT_OK, (uint32_t)j->id, wait_msg);
+        sched_request_pass();
+    }
 }
 
 /* ---- status (Sections 3, 5D, 14) ---- */
@@ -287,12 +423,47 @@ void handle_client_msg(peer_t *p, msg_t *m)
     case MSG_C_MIGRATE:
         reply_todo(p, "migrate");          /* TODO(S14) */
         break;
-    case MSG_C_CRONS:
-        reply_todo(p, "crons");            /* TODO(S12) */
+    case MSG_C_CRONS: {
+        /* List all non-cancelled cron templates owned by this client. */
+        sbuf_t s;
+        sb_init(&s);
+        sb_printf(&s, "--- Cron Templates ---\n");
+        sb_printf(&s, "%-6s %-12s %-8s %-8s %s\n",
+                  "ID", "User", "Every(s)", "Runs", "Binary");
+        int found = 0;
+        for (int i = 0; i < g.ncrons; i++) {
+            cron_tmpl_t *t = g.crons[i];
+            if (!t || t->cancelled)
+                continue;
+            sb_printf(&s, "%-6d %-12s %-8u %-8d %s\n",
+                      t->id, t->user, t->spec.every_sec, t->runs, t->spec.binary);
+            found++;
+        }
+        if (!found)
+            sb_printf(&s, "(no active cron templates)\n");
+        sb_printf(&s, "----------------------\n");
+        reply_textbuf(p->conn, s.s, s.len);
+        sb_free(&s);
         break;
-    case MSG_C_CANCEL_CRON:
-        reply_todo(p, "cancel-cron");      /* TODO(S12) */
+    }
+    case MSG_C_CANCEL_CRON: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+        uint32_t cid = rb_u32(&r);
+        if (r.err || cid == 0 || (int)cid > g.ncrons) {
+            reply_error(p->conn, "unknown cron template %u", cid);
+            break;
+        }
+        cron_tmpl_t *t = g.crons[cid - 1];
+        if (!t || t->cancelled) {
+            reply_error(p->conn, "cron %u not found or already cancelled", cid);
+            break;
+        }
+        t->cancelled = 1;
+        log_line("Cron template %d cancelled by %s", t->id, p->client->user);
+        reply_text(p->conn, "Cron %u cancelled.\n", cid);
         break;
+    }
     case MSG_C_HELLO:
         reply_error(p->conn, "already logged in as %s", p->client->user);
         break;
