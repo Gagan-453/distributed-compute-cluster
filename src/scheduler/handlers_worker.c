@@ -2,6 +2,7 @@
 #include "sched.h"
 #include "log.h"
 #include "util.h"
+#include "spec.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -167,13 +168,52 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         worker_set_state(w, W_DRAINING, "drain requested locally");
         conn_send_empty(w->conn, MSG_S_DRAIN_ACK);
         break;
-    case MSG_W_CACHE_INV:
-        /* TODO(S13): replace w's cached set with the list in the message. */
+    case MSG_W_CACHE_INV: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+        uint32_t n = rb_u32(&r);
+        worker_cache_clear(w);
+        for (uint32_t i = 0; i < n && !r.err; i++) {
+            char sha1[SHA1_HEX_LEN + 1];
+            rb_str(&r, sha1, sizeof sha1);
+            if (!r.err && sha1[0])
+                worker_cache_add(w, sha1);
+        }
+        log_line("Worker %d cache inventory updated: %d binaries", w->id, w->ncached);
         break;
-    case MSG_W_CACHE_MISS:
-        /* TODO(S13): worker_cache_remove(w, sha1); resend full file, then
-         *   ASSIGN again with FILE_SENT. Not a failed attempt. */
+    }
+    case MSG_W_CACHE_MISS: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+        uint32_t job_id = rb_u32(&r);
+        char sha1[SHA1_HEX_LEN + 1];
+        rb_str(&r, sha1, sizeof sha1);
+        if (r.err) break;
+        log_line("Worker %d reported cache miss for Job %u (sha1 %s)", w->id, job_id, sha1);
+        worker_cache_remove(w, sha1);
+        job_t *j = job_get((int)job_id);
+        if (j && j->state == JOB_RUNNING && j->worker_id == w->id && j->has_file) {
+            const char *fname = strrchr(j->spec.binary, '/');
+            fname = fname ? fname + 1 : j->spec.binary;
+            if (!*fname) fname = "binary";
+
+            stream_binary_to_worker(w, j, fname);
+            worker_cache_add(w, j->sha1);
+
+            wbuf_t b;
+            wb_init(&b);
+            wb_u32(&b, (uint32_t)j->id);
+            spec_encode(&b, &j->spec);
+            wb_u8(&b, FILE_SENT);
+            wb_str(&b, j->sha1);
+            wb_str(&b, fname);
+            conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
+            wb_free(&b);
+            log_line("Job %d: resent binary '%s' (sha1 %.8s...) to Worker %d after cache miss",
+                     j->id, fname, j->sha1, w->id);
+        }
         break;
+    }
     case MSG_W_CHECKPOINT:
         /* TODO(S14): store latest checkpoint for the job (ckpt, ckpt_len,
          *   ckpt_seq++, ckpt_ms = now). */

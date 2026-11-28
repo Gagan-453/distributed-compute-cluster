@@ -13,6 +13,7 @@
 #include "util.h"
 #include "spec.h"
 
+#include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -103,15 +104,17 @@ static int worker_fits(const worker_t *w, const job_t *j)
 static worker_t *choose_worker(job_t *j)
 {
     /*
-     * TODO(S4B step 2-3, S4D, S13, S14):
-     * candidates = workers where worker_fits(w, j)
-     * if j->migrated_from and another candidate exists, drop that worker
-     * pick best by: idle > cached binary > lower cpu_load > fewer njobs
-     * log the decision:
+     * Section 4D / 13:
+     * Full tiebreaker order at step 3:
+     *   idle > cached binary > lowest CPU% > fewest running jobs
+     * Log the decision:
+     *   "Job 2 -> Worker 1001 (chosen over 1002: binary cached vs not cached, both idle)"
+     *   "Job 4 -> Worker 1002 (chosen over 1001: idle vs busy)"
      *   "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
      */
     worker_t *best = NULL;
     worker_t *runner_up = NULL;
+    char winning_reason[128] = "";
 
     for (int i = 0; i < g.nworkers; i++) {
         worker_t *w = g.workers[i];
@@ -123,37 +126,60 @@ static worker_t *choose_worker(job_t *j)
             continue;
         }
 
-        int w_is_better = 0;
+        int w_idle = (w->njobs == 0);
+        int best_idle = (best->njobs == 0);
+        int w_cached = (j->has_file && worker_cache_has(w, j->sha1));
+        int best_cached = (j->has_file && worker_cache_has(best, j->sha1));
 
-        if (w->cpu_load < best->cpu_load) {
-            w_is_better = 1;
-        }
-        else if (w->cpu_load == best->cpu_load) {
-            if (w->njobs < best->njobs){
+        int w_is_better = 0;
+        char reason[128] = "";
+
+        if (w_idle != best_idle) {
+            if (w_idle > best_idle) {
                 w_is_better = 1;
+            }
+            snprintf(reason, sizeof reason, "idle vs busy");
+        } else if (w_cached != best_cached) {
+            if (w_cached > best_cached) {
+                w_is_better = 1;
+            }
+            snprintf(reason, sizeof reason, "binary cached vs not cached, %s",
+                     w_idle ? "both idle" : "both busy");
+        } else if (w->cpu_load != best->cpu_load) {
+            if (w->cpu_load < best->cpu_load) {
+                w_is_better = 1;
+                snprintf(reason, sizeof reason, "CPU %u%% vs %u%%", w->cpu_load, best->cpu_load);
+            } else {
+                snprintf(reason, sizeof reason, "CPU %u%% vs %u%%", best->cpu_load, w->cpu_load);
+            }
+        } else if (w->njobs != best->njobs) {
+            if (w->njobs < best->njobs) {
+                w_is_better = 1;
+                snprintf(reason, sizeof reason, "%u jobs vs %u jobs", w->njobs, best->njobs);
+            } else {
+                snprintf(reason, sizeof reason, "%u jobs vs %u jobs", best->njobs, w->njobs);
             }
         }
 
         if (w_is_better) {
             runner_up = best;
             best = w;
-        }
-        else {
+            str_copy(winning_reason, sizeof winning_reason, reason);
+        } else {
             if (!runner_up) {
                 runner_up = w;
+                str_copy(winning_reason, sizeof winning_reason, reason);
             }
         }
     }
 
     if (best) {
-        if (runner_up) {
-            log_line("Job %d -> Worker %d (chosen over %d: CPU %u%% vs %u%%)",
-                     j->id, best->id, runner_up->id, best->cpu_load, runner_up->cpu_load);
-        }
-        else {
+        if (runner_up && winning_reason[0]) {
+            log_line("Job %d -> Worker %d (chosen over %d: %s)",
+                     j->id, best->id, runner_up->id, winning_reason);
+        } else {
             log_line("Job %d -> Worker %d (CPU %u%%)", j->id, best->id, best->cpu_load);
         }
-
         return best;
     }
 
@@ -170,7 +196,7 @@ static int try_preempt(job_t *j)
     return 0;
 }
 
-static void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname)
+void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname)
 {
     int fd = open(j->spec.binary, O_RDONLY);
     if (fd < 0) {
@@ -225,10 +251,14 @@ static void start_job_on(job_t *j, worker_t *w)
     if (j->has_file) {
         if (worker_cache_has(w, j->sha1)) {
             file_mode = FILE_CACHED;
+            log_line("Job %d: %s already cached (sha1 %.8s...) on Worker %d, not sending",
+                     j->id, j->spec.binary, j->sha1, w->id);
         } else {
             stream_binary_to_worker(w, j, fname);
             worker_cache_add(w, j->sha1);
             file_mode = FILE_SENT;
+            log_line("Job %d: sent %s (%llu bytes, sha1 %.8s...) -> Worker %d",
+                     j->id, j->spec.binary, (unsigned long long)j->file_size, j->sha1, w->id);
         }
     }
 

@@ -156,6 +156,7 @@ void notify_log_end(int job_id, const char *footer);
 /* schedule.c */
 void sched_request_pass(void);
 void schedule_pass(void);
+void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname);
 
 /* cron.c */
 void cron_tick(int64_t now);
