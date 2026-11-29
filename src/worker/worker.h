@@ -89,6 +89,7 @@ uint64_t    cache_limit_bytes(void);
 int         cache_init(void);
 int         cache_list(char (*out)[SHA1_HEX_LEN + 1], int max);
 int         cache_lookup(const char *sha1, char *path_out, size_t n);
+void cache_touch(const char *path);
 
 /* checkpoint.c */
 void checkpoint_poll(void);

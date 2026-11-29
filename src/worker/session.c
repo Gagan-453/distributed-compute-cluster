@@ -163,8 +163,9 @@ static void handle_sched_msg(msg_t *m)
         const char *exec_path = NULL;
 
         if (file_mode == FILE_SENT || file_mode == FILE_CACHED) {
-            if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
-                exec_path = bin_path;
+                if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
+                    exec_path = bin_path;
+                    cache_touch(exec_path);  //counts as used
             } else if (file_mode == FILE_CACHED) {
                 log_line("Cache miss for Job %u (sha1 %s)", job_id, sha1);
                 wbuf_t wb;

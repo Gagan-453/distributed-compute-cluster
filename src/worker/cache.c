@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 
 const char *cache_dir(void)
 {
@@ -97,6 +99,13 @@ int cache_lookup(const char *sha1, char *path_out, size_t n)
     }
     closedir(dir);
     return found ? 0 : -1;
+}
+
+/* LRU: a file's mtime is its "last used" time. */
+//Storing sets it; starting a job from it refreshes it. 
+void cache_touch(const char *path) {
+    if (utimes(path, NULL) < 0)  //set atime and mtime to now (NULL)
+        log_line("WARNING: cannot update last-used time of %s", path);
 }
 
 /*
