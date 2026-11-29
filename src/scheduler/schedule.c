@@ -210,13 +210,94 @@ static worker_t *choose_worker(job_t *j)
     return NULL;
 }
 
+static int cmp_victim(const void *a, const void *b)
+{
+    const job_t *j1 = *(const job_t **)a;
+    const job_t *j2 = *(const job_t **)b;
+
+    if (j1->spec.prio != j2->spec.prio) return (int)j2->spec.prio - (int)j1->spec.prio;
+
+    if (j1->submit_ms < j2->submit_ms) return 1;
+    if (j1->submit_ms > j2->submit_ms) return -1;
+    return j2->id - j1->id;
+}
+
 static int try_preempt(job_t *j)
 {
-    (void)j;
-    /* TODO(S10): only for eff_prio == 1. Find a worker where killing
-     * preemptible jobs (lowest priority first, newest first among equals)
-     * frees enough; kill just enough; requeue them WITHOUT using an attempt;
-     * set their held_for_job = j->id. Return 1 if preemption was started. */
+    if (j->eff_prio != 1) return 0;
+
+    for (int i = 0; i < g.nworkers; i++) 
+    {
+        worker_t *w = g.workers[i];
+        if (w->state != W_ALIVE || !w->conn) continue;
+
+
+        if (w->cores_total < j->spec.cores || w->ram_total < j->spec.ram_mb || w->gpu_total < j->spec.gpu) continue;
+
+        job_t *candidates[64];
+        int ncand = 0;
+
+        for (int k = 0; k < g.njobs; k++) 
+        {
+            job_t *cand = g.jobs[k];
+            
+            if (cand->worker_id == w->id && cand->state == JOB_RUNNING && cand->spec.preemptible) 
+            {
+                if (ncand < 64) candidates[ncand++] = cand;
+            }
+        }
+
+        if (ncand == 0) continue;
+
+        qsort(candidates, (size_t)ncand, sizeof *candidates, cmp_victim);
+
+        uint32_t sim_cores = w->cores_free;
+        uint32_t sim_ram   = w->ram_free;
+        uint32_t sim_gpu   = w->gpu_free;
+        int nvictims = 0;
+
+        for (int k = 0; k < ncand; k++) 
+        {
+            sim_cores += candidates[k]->spec.cores;
+            sim_ram   += candidates[k]->spec.ram_mb;
+            sim_gpu   += candidates[k]->spec.gpu;
+            nvictims++;
+
+            if (sim_cores >= j->spec.cores && sim_ram   >= j->spec.ram_mb && sim_gpu   >= j->spec.gpu) 
+            {
+                break;
+            }
+        }
+
+        if (sim_cores < j->spec.cores || sim_ram   < j->spec.ram_mb || sim_gpu   < j->spec.gpu) {
+            continue;
+        }
+
+        for (int k = 0; k < nvictims; k++) {
+            job_t *victim = candidates[k];
+
+            wbuf_t b;
+            wb_init(&b);
+            wb_u32(&b, (uint32_t)victim->id);
+            wb_u8(&b, KILL_PREEMPT);
+            conn_send_wb(w->conn, MSG_S_KILL, &b);
+            wb_free(&b);
+
+            w->cores_free += victim->spec.cores;
+            w->ram_free   += victim->spec.ram_mb;
+            w->gpu_free   += victim->spec.gpu;
+            w->njobs--;
+
+            victim->worker_id = -1;
+            victim->held_for_job = j->id;
+            job_set_state(victim, JOB_QUEUED, "preempted");
+            notify_user(victim->user, "[Event] Job %d preempted, moved back to QUEUED.", victim->id);
+        }
+
+        start_job_on(j, w);
+        return 1;
+    }
+
     return 0;
 }
 
