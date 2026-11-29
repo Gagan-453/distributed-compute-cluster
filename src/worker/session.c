@@ -35,7 +35,8 @@ static struct {
 int worker_register(void)
 {
     static char hashes[4096][SHA1_HEX_LEN + 1];
-    int n = cache_list(hashes, 4096);   /* Section 13: tell the scheduler what we have */
+    cache_evict(NULL);//trim first if the limit shrank since last run 
+    int n = cache_list(hashes, 4096); // tell the scheduler what we have 
 
     wbuf_t b;
     wb_init(&b);
@@ -101,6 +102,22 @@ static void send_heartbeat(void)
     }
     conn_send_wb(W.conn, MSG_W_HEARTBEAT, &b);
     wb_free(&b);
+}
+
+// tell the scheduler which programs this worker still has.
+static void send_cache_inventory(void)
+{
+    static char hashes[4096][SHA1_HEX_LEN + 1];
+    int n = cache_list(hashes, 4096);
+
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, (uint32_t)n);
+    for (int i = 0; i < n; i++)
+        wb_str(&b, hashes[i]);
+    conn_send_wb(W.conn, MSG_W_CACHE_INV, &b);
+    wb_free(&b);
+    log_line("Cache: sent inventory to scheduler (%d programs)", n);
 }
 
 static void begin_drain(const char *how)
@@ -308,6 +325,10 @@ static void handle_sched_msg(msg_t *m)
         chmod(g_file_rx.final_path, 0755);
         log_line("Verified SHA-1 and stored binary '%s' (%s, %llu B)",
                  g_file_rx.fname, sha1, (unsigned long long)g_file_rx.received_size);
+
+        /* keep the cache under its limit; never evict the file just stored */
+        if (cache_evict(sha1) > 0)
+            send_cache_inventory();
         break;
     }
     case MSG_S_CHECKPOINT_PUT:
