@@ -75,8 +75,17 @@ static int cmp_priority(const void *a, const void *b)
 
 static int held_by_preemption(const job_t *j)
 {
-    (void)j;
-    return 0; /* TODO(S10): skip while held_for_job's P1 job hasn't started. */
+    if (j->held_for_job == 0) return 0;
+
+    job_t *p1 = job_get(j->held_for_job);
+
+    if (!p1 || p1->state == JOB_RUNNING || p1->state == JOB_COMPLETED || p1->state == JOB_FAILED || p1->state == JOB_CANCELLED || p1->state == JOB_FAILED_PERMANENT) 
+    {
+        ((job_t *)j)->held_for_job = 0;
+        return 0;
+    }
+
+    return 1;
 }
 
 static uint32_t user_running_cores(const char *user)
@@ -235,6 +244,14 @@ static void start_job_on(job_t *j, worker_t *w)
 
     conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
     wb_free(&b);
+
+    for (int i = 0; i < g.njobs; i++) 
+    {
+        if (g.jobs[i]->held_for_job == j->id) 
+        {
+            g.jobs[i]->held_for_job = 0;
+        }
+    }
 }
 
 /* ---------------- the pass ---------------- */
