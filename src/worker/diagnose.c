@@ -5,8 +5,7 @@
 #include <stdio.h>
 #include <sys/wait.h>
 
-const char *signal_description(int sig)
-{
+const char *signal_description(int sig) {
     switch (sig) {
     case SIGSEGV: return "SIGSEGV - Segmentation Fault";
     case SIGFPE:  return "SIGFPE - Floating Point Exception";
@@ -26,12 +25,11 @@ const char *signal_description(int sig)
     return "unknown signal";
 }
 
-void diagnose(const job_slot_t *s, char *out, size_t n)
-{
+void diagnose(const job_slot_t *s, char *out, size_t n) {
     if (!s || !out || n == 0)
         return;
 
-    /* 1. Worker internal kill reasons */
+    // 1. Worker internal kill reasons
     if (s->kill_reason == KILL_TIMEOUT) {
         snprintf(out, n, "Wall-clock timeout exceeded (%us limit)", s->spec.time_sec);
         return;
@@ -45,7 +43,7 @@ void diagnose(const job_slot_t *s, char *out, size_t n)
         return;
     }
     if (s->kill_reason == KILL_PREEMPT) {
-        snprintf(out, n, "Preempted by higher priority job");
+        snprintf(out, n, "Preempted by higher priority process");
         return;
     }
     if (s->kill_reason == KILL_MIGRATE) {
@@ -53,28 +51,32 @@ void diagnose(const job_slot_t *s, char *out, size_t n)
         return;
     }
 
-    /* 2. Signals */
+    // 2. Signals
     if (WIFSIGNALED(s->wstatus)) {
         int sig = WTERMSIG(s->wstatus);
         if (sig == SIGXCPU) {
             snprintf(out, n, "Wall-clock timeout exceeded (%us limit)", s->spec.time_sec);
-        } else {
+        } 
+        else {
             snprintf(out, n, "Terminated by signal %d (%s)", sig, signal_description(sig));
         }
         return;
     }
 
-    /* 3. Exit status */
+    // 3. Exit status
     if (WIFEXITED(s->wstatus)) {
         int code = WEXITSTATUS(s->wstatus);
         if (code == 0) {
             snprintf(out, n, "Completed successfully");
-        } else if (code == 127) {
+        }
+        else if (code == 127) {
             snprintf(out, n, "Exited with code 127 (command not found)");
-        } else if (code == JOB_SETUP_FAILED) {
+        }
+        else if (code == JOB_SETUP_FAILED) {
             snprintf(out, n, "Exited with code %d (job setup failed on worker, see job output)",
                      JOB_SETUP_FAILED);
-        } else {
+        }
+        else {
             snprintf(out, n, "Exited with code %d", code);
         }
         return;
