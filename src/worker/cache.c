@@ -13,6 +13,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 const char *cache_dir(void)
 {
@@ -108,13 +109,94 @@ void cache_touch(const char *path) {
         log_line("WARNING: cannot update last-used time of %s", path);
 }
 
-/*
- * TODO(S13, size limit): after storing a new file, while the folder is over
- * cache_limit_bytes(): evict the least recently used file, except
- *   - the file just stored, and
- *   - any file a running job is using.
- * Track "last used" yourself (in memory + maybe touch/utimes() so it
- * survives restarts). Then send MSG_W_CACHE_INV with what's left.
- * Test: OSN_CACHE_SIZE_MB=2 with pad_a/pad_b/pad_c; submit A, B, A, C ->
- * B is evicted.
+
+/* A file's mtime in nanoseconds */
+#ifdef __APPLE__
+#define ST_MTIME_NS(st) ((int64_t)(st).st_mtimespec.tv_sec * 1000000000LL + (st).st_mtimespec.tv_nsec)
+#else
+#define ST_MTIME_NS(st) ((int64_t)(st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
+#endif
+
+#define MAX_CACHE_FILES 1024
+
+/* Is any job on this worker using the program with this hash? */
+static int sha_in_use(const char *sha1)
+{
+    for (int i = 0; i < MAX_LOCAL_JOBS; i++)
+        if (W.jobs[i].used && strcasecmp(W.jobs[i].sha1, sha1) == 0)
+            return 1;
+    return 0;
+}
+
+/* While the cache folder is over cache_limit_bytes(), delete the least recently used program. Never delete keep_sha1 (the file just stored)
+ or a program a job is using.
  */
+int cache_evict(const char *keep_sha1) {
+    // reutrns how many files have been deleted
+    static struct {
+        char     name[256];
+        char     sha1[SHA1_HEX_LEN + 1];
+        uint64_t size;
+        int64_t  used_ns;
+        int      gone;
+    } f[MAX_CACHE_FILES];
+    int nf = 0;
+    uint64_t total = 0, limit = cache_limit_bytes();
+
+    //list the cached programs with size and last-used time 
+    DIR *dir = opendir(cache_dir());
+    if (!dir)
+        return 0;
+    struct dirent *dp;
+    while ((dp = readdir(dir)) != NULL && nf < MAX_CACHE_FILES) {
+        size_t len = strlen(dp->d_name);
+        if (dp->d_name[0] == '.' || len < SHA1_HEX_LEN + 2 ||
+            dp->d_name[len - SHA1_HEX_LEN - 1] != '.')
+            continue;
+        char path[PATH_MAX_LEN];
+        snprintf(path, sizeof path, "%s/%s", cache_dir(), dp->d_name);
+        struct stat st;
+        if (stat(path, &st) < 0 || !S_ISREG(st.st_mode))
+            continue;
+        str_copy(f[nf].name, sizeof f[nf].name, dp->d_name);
+        str_copy(f[nf].sha1, sizeof f[nf].sha1, dp->d_name + len - SHA1_HEX_LEN);
+        f[nf].size = (uint64_t)st.st_size;
+        f[nf].used_ns = ST_MTIME_NS(st);
+        f[nf].gone = 0;
+        total += f[nf].size;
+        nf++;
+    }
+    closedir(dir);
+
+    // evict oldest-used first until it fits 
+    int evicted = 0;
+    while (total > limit) {
+        int victim = -1;
+        for (int i = 0; i < nf; i++) {
+            if (f[i].gone)
+                continue;
+            if (keep_sha1 && strcasecmp(f[i].sha1, keep_sha1) == 0)
+                continue;// just stored 
+            if (sha_in_use(f[i].sha1))
+                continue; //a job is using it
+            if (victim < 0 || f[i].used_ns < f[victim].used_ns)
+                victim = i;
+        }
+        if (victim < 0) {
+            log_line("WARNING: cache is over its limit but every file is protected");
+            break;
+        }
+        char path[PATH_MAX_LEN];
+        snprintf(path, sizeof path, "%s/%s", cache_dir(), f[victim].name);
+        f[victim].gone = 1;
+        if (unlink(path) < 0) {
+            log_line("WARNING: cannot evict %s", path);
+            continue; //try the next oldest
+        }
+        total -= f[victim].size;
+        evicted++;
+        log_line("Cache: evicted %s (%llu B, least recently used)",
+                 f[victim].name, (unsigned long long)f[victim].size);
+    }
+    return evicted;
+}
