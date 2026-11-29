@@ -79,12 +79,52 @@ static int held_by_preemption(const job_t *j)
     return 0; /* TODO(S10): skip while held_for_job's P1 job hasn't started. */
 }
 
+static uint32_t user_running_cores(const char *user)
+{
+    uint32_t cores = 0;
+    for (int i = 0; i < g.njobs; i++) {
+        job_t *job = g.jobs[i];
+        if (job->state == JOB_RUNNING && strcmp(job->user, user) == 0) {
+            cores += job->spec.cores;
+        }
+    }
+    return cores;
+}
+
 static int skip_for_quota(const job_t *j, job_t **v, int n)
 {
-    (void)j; (void)v; (void)n;
-    /* TODO(S11): user holds > QUOTA_PERCENT % of non-DEAD cores AND another
-     * not-over-quota user has a QUEUED job -> skip. Log each skip once per
-     * pair per pass. Exactly 50% is NOT over quota. */
+    uint32_t total_cluster_cores = 0;
+
+    for (int i = 0; i < g.nworkers; i++) 
+    {
+        if (g.workers[i]->state != W_DEAD) 
+        {
+            total_cluster_cores += g.workers[i]->cores_total;
+        }
+    }
+
+    if (total_cluster_cores == 0) return 0;
+
+    uint32_t my_cores = user_running_cores(j->user);
+    if (my_cores * 2 <= total_cluster_cores) 
+    {
+        return 0;
+    }
+
+    for (int k = 0; k < n; k++) 
+    {
+        job_t *other_job = v[k];
+
+        if (strcmp(other_job->user, j->user) == 0) continue;
+
+        uint32_t other_cores = user_running_cores(other_job->user);
+        if (other_cores * 2 <= total_cluster_cores) 
+        {
+            log_line("Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)", j->id, j->user, other_job->id, other_job->user);
+            return 1;
+        }
+    }
+
     return 0;
 }
 
