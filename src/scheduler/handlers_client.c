@@ -89,8 +89,56 @@ static void on_submit(peer_t *p, msg_t *m)
         return;
     }
 
-    /* TODO(S12): if (sp.every_sec) -> register a cron template instead of a
-     *   job; reply SUBMIT_CRON_OK with the template id; return. */
+    if (sp.every_sec > 0) 
+    {
+        if (g.ncrons == g.cap_crons) 
+        {
+            int nc = g.cap_crons ? g.cap_crons * 2 : 16;
+
+            cron_tmpl_t **nt = realloc(g.crons, (size_t)nc * sizeof *nt);
+            
+            if (!nt) 
+            {
+                send_submit_resp(p->conn, SUBMIT_INVALID, 0, "out of memory");
+                return;
+            }
+
+            g.crons = nt;
+            g.cap_crons = nc;
+        }
+
+        cron_tmpl_t *t = calloc(1, sizeof *t);
+        if (!t) 
+        {
+            send_submit_resp(p->conn, SUBMIT_INVALID, 0, "out of memory");
+            return;
+        }
+
+        t->id = g.ncrons + 1;
+        str_copy(t->user, sizeof t->user, p->client->user);
+        t->spec = sp;
+        t->runs = 0;
+        t->cancelled = 0;
+        t->next_ms = now_ms() + (int64_t)sp.every_sec * 1000;
+        g.crons[g.ncrons++] = t;
+
+        job_spec_t child_spec = t->spec;
+        child_spec.every_sec = 0;
+        job_t *j = job_create(t->user, &child_spec, JOB_QUEUED);
+
+        if (j) 
+        {
+            j->has_file = sha1_file_hex(child_spec.binary, j->sha1, &j->file_size) == 0;
+            j->cron_id = t->id;
+            j->cron_run = ++t->runs;
+            notify_user(t->user, "[Event] Cron %d injected Job %d (run #%d).", t->id, j->id, t->runs);
+            sched_request_pass();
+        }
+
+        send_submit_resp(p->conn, SUBMIT_CRON_OK, (uint32_t)t->id, "");
+        log_line("Cron template %d registered by %s: %s (every %us)",t->id, t->user, t->spec.binary, sp.every_sec);
+        return;
+    }
 
     /* TODO(S8): parse sp.depends_on ("1,2,g3"): resolve g<id> to the jobs
      *   in that group *now*; reject unknown job/group ids with
@@ -151,6 +199,45 @@ static void on_status(peer_t *p, msg_t *m)
     sb_free(&s);
 }
 
+static void on_crons(peer_t *p)
+{
+    sbuf_t s;
+    sb_init(&s);
+    sb_printf(&s, "--- Cron Templates ---\n");
+    sb_printf(&s, "%-4s %-12s %-10s %-8s %-12s %s\n","ID", "User", "Interval", "Runs", "Status", "Command");
+
+    for (int i = 0; i < g.ncrons; i++) 
+    {
+        cron_tmpl_t *t = g.crons[i];
+        char interval[32];
+        snprintf(interval, sizeof interval, "%us", t->spec.every_sec);
+        sb_printf(&s, "%-4d %-12s %-10s %-8d %-12s %s\n",t->id, t->user, interval, t->runs,t->cancelled ? "CANCELLED" : "ACTIVE",t->spec.binary);
+    }
+
+    if (g.ncrons == 0) sb_printf(&s, "(no cron templates)\n");
+    sb_printf(&s, "----------------------\n");
+    reply_textbuf(p->conn, s.s, s.len);
+    sb_free(&s);
+}
+
+static void on_cancel_cron(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    uint32_t tid = rb_u32(&r);
+
+    if (r.err || tid < 1 || tid > (uint32_t)g.ncrons || g.crons[tid - 1]->cancelled) 
+    {
+        reply_error(p->conn, "no such active cron template %u", tid);
+        return;
+    }
+
+    cron_tmpl_t *t = g.crons[tid - 1];
+    t->cancelled = 1;
+    log_line("Cron template %u cancelled by %s", tid, p->client->user);
+    reply_text(p->conn, "Cron template %u cancelled.", tid);
+}
+
 void handle_client_msg(peer_t *p, msg_t *m)
 {
     switch (m->type) {
@@ -184,10 +271,10 @@ void handle_client_msg(peer_t *p, msg_t *m)
         reply_todo(p, "migrate");          /* TODO(S14) */
         break;
     case MSG_C_CRONS:
-        reply_todo(p, "crons");            /* TODO(S12) */
+        on_crons(p);
         break;
     case MSG_C_CANCEL_CRON:
-        reply_todo(p, "cancel-cron");      /* TODO(S12) */
+        on_cancel_cron(p, m);
         break;
     case MSG_C_HELLO:
         reply_error(p->conn, "already logged in as %s", p->client->user);
