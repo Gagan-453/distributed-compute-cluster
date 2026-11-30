@@ -72,7 +72,6 @@ int mkdir_p(const char *path, unsigned mode)
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
 
 void sb_init(sbuf_t *b)
 {
@@ -110,7 +109,6 @@ void sb_printf(sbuf_t *b, const char *fmt, ...)
     b->len += (size_t)need;
 }
 
-/* ------------------------------------------------------------------ */
 
 int linebuf_read(linebuf_t *lb, int fd)
 {

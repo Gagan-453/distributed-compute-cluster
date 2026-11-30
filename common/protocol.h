@@ -13,27 +13,21 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ------------------------------------------------------------------ */
 /* Framing: every TCP message is  [magic u32][type u32][len u32][payload] */
 /* All integers on the wire are big-endian (see wire.h).               */
-/* ------------------------------------------------------------------ */
 #define PROTO_MAGIC          0x4F534E31u            /* "OSN1" */
 #define FRAME_HDR_LEN        12u
 #define MAX_FRAME_PAYLOAD    (4u * 1024u * 1024u)   /* 4 MB hard cap per frame */
 #define FILE_CHUNK_SIZE      (256u * 1024u)         /* binary transfer chunk */
 
-/* ------------------------------------------------------------------ */
 /* UDP discovery (Section 2C)                                          */
-/* ------------------------------------------------------------------ */
 #define DEFAULT_DISCOVERY_PORT 9999
 #define DISCOVERY_REQUEST      "OSN_DISCOVER_V1"
 #define DISCOVERY_REPLY        "OSN_SCHEDULER_V1"   /* reply: "<REPLY> <tcp_port>" */
 #define DISCOVERY_TIMEOUT_MS   2000
 #define DISCOVERY_RETRIES      3
 
-/* ------------------------------------------------------------------ */
 /* Tunables straight from the spec                                     */
-/* ------------------------------------------------------------------ */
 #define JOB_QUEUE_CAPACITY     1024   /* 4A: bounded queue */
 #define MAX_JOB_ATTEMPTS       3      /* 4C: retry limit (constant, not a flag) */
 #define HEARTBEAT_INTERVAL_MS  2000   /* 4C */
@@ -58,9 +52,7 @@
 #define DEPSPEC_LEN            512
 #define SHA1_HEX_LEN           40
 
-/* ------------------------------------------------------------------ */
 /* State machines (Section 1). Define ALL states now, even unused ones. */
-/* ------------------------------------------------------------------ */
 typedef enum {
     JOB_WAITING = 0,
     JOB_QUEUED,
@@ -81,10 +73,8 @@ typedef enum {
 
 typedef enum { ALGO_FIFO = 0, ALGO_PRIORITY } sched_algo_t;
 
-/* ------------------------------------------------------------------ */
 /* Message types. Prefix = direction: C_ client->sched, S_ sched->peer, */
 /* W_ worker->sched. Payloads: docs/PROTOCOL.md                         */
-/* ------------------------------------------------------------------ */
 typedef enum {
     /* client -> scheduler */
     MSG_C_HELLO = 100,      /* str username */

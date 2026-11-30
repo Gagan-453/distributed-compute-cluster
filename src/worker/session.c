@@ -8,13 +8,29 @@
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include "sha1.h"
 
 #define LOOP_TICK_MS 100
+
+static struct {
+    int in_progress;
+    int fd;
+    char sha1[SHA1_HEX_LEN + 1];
+    char fname[256];
+    char part_path[PATH_MAX_LEN];
+    char final_path[PATH_MAX_LEN];
+    uint64_t expected_size;
+    uint64_t received_size;
+    sha1_ctx_t ctx;
+} g_file_rx;
 
 int worker_register(void)
 {
@@ -67,9 +83,14 @@ static void send_heartbeat(void)
         job_slot_t *s = &W.jobs[i];
         if (!s->used || !s->pid)
             continue;
-        /* Section 5D: refresh live numbers. proc_sample() is a TODO. */
-        if (!s->exited)
+        // Section 5D: refresh live numbers.
+        if (!s->exited) {
             proc_sample(s->pid, &s->rss_kb, &s->page_faults, &s->cpu_ms);
+            log_line("Job %u: rss=%lluKB faults=%llu cpu=%llums", s->job_id,
+            (unsigned long long)s->rss_kb, (unsigned long long)s->page_faults,
+            (unsigned long long)s->cpu_ms);
+        }
+            
         if (s->rss_kb > s->peak_rss_kb)
             s->peak_rss_kb = s->rss_kb;
         wb_u32(&b, s->job_id);
@@ -97,10 +118,14 @@ static void handle_stdin_line(const char *line)
 {
     if (!strcmp(line, "drain"))
         begin_drain("locally");
-    else if (!strcmp(line, "help"))
-        printf("commands: drain, help\n");
+    else if (!strncmp(line, "kill ", 5)) {
+        job_slot_t *s = slot_find((uint32_t)atoi(line + 5));
+        if (s)
+            runner_kill(s, KILL_CANCEL);
+    } else if (!strcmp(line, "help"))
+        printf("commands: drain, kill <job_id>, help\n");
     else if (line[0])
-        printf("unknown command '%s' (try: drain)\n", line);
+        printf("unknown command '%s' (try: drain, kill <job_id>, help)\n", line);
     if (isatty(STDIN_FILENO)) {
         printf("worker> ");
         fflush(stdout);
@@ -124,32 +149,193 @@ static void handle_sched_msg(msg_t *m)
             log_line("Malformed ASSIGN");
             break;
         }
+        if (W.draining) {
+            log_line("Refusing ASSIGN for Job %u (draining)", job_id);
+            break;
+        }
         log_line("Job %u ASSIGNED (%s, file_mode=%u)", job_id, spec.binary, file_mode);
-        /*
-         * TODO(S5A/S13/S14):
-         *   s = slot_alloc(job_id)  (it may already exist if a checkpoint arrived first)
-         *   s->spec = spec;
-         *   FILE_CACHED: cache_lookup(sha1) -> if missing send MSG_W_CACHE_MISS and wait
-         *   FILE_SENT:   the file was just stored by the FILE_* handlers
-         *   FILE_NONE:   run spec.binary by name
-         *   runner_start(s, path_or_NULL); send MSG_W_JOB_STARTED (job_id, pid)
-         */
+
+        job_slot_t *s = slot_alloc(job_id);
+        if (!s) {
+            log_line("Job %u: no free slots available", job_id);
+            break;
+        }
+        s->spec = spec;
+        str_copy(s->sha1, sizeof s->sha1, sha1);
+
+        char bin_path[PATH_MAX_LEN];
+        const char *exec_path = NULL;
+
+        if (file_mode == FILE_SENT || file_mode == FILE_CACHED) {
+            if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
+                exec_path = bin_path;
+            } else if (file_mode == FILE_CACHED) {
+                log_line("Cache miss for Job %u (sha1 %s)", job_id, sha1);
+                wbuf_t wb;
+                wb_init(&wb);
+                wb_u32(&wb, job_id);
+                wb_str(&wb, sha1);
+                conn_send_wb(W.conn, MSG_W_CACHE_MISS, &wb);
+                wb_free(&wb);
+                break;
+            } else {
+                log_line("Warning: FILE_SENT but file not found in cache for sha1 %s", sha1);
+            }
+        }
+
+        if (runner_start(s, exec_path) == 0) {
+            wbuf_t wb;
+            wb_init(&wb);
+            wb_u32(&wb, job_id);
+            wb_u32(&wb, (uint32_t)s->pid);
+            conn_send_wb(W.conn, MSG_W_JOB_STARTED, &wb);
+            wb_free(&wb);
+        }
         break;
     }
-    case MSG_S_FILE_BEGIN:
-    case MSG_S_FILE_CHUNK:
-    case MSG_S_FILE_END:
-        /* TODO(S13): write into cache_dir()/<name>.<sha1>.part, verify the
-         *   hash on END, rename into place, chmod 0755, enforce the size
-         *   limit (LRU), send MSG_W_CACHE_INV after evicting. */
+    case MSG_S_FILE_BEGIN: {
+        char sha1[SHA1_HEX_LEN + 1];
+        char fname[256];
+        rb_str(&r, sha1, sizeof sha1);
+        rb_str(&r, fname, sizeof fname);
+        uint64_t size = rb_u64(&r);
+        if (r.err) {
+            log_line("Malformed FILE_BEGIN");
+            break;
+        }
+
+        /* Clean up any interrupted previous transfer */
+        if (g_file_rx.in_progress) {
+            if (g_file_rx.fd >= 0)
+                close(g_file_rx.fd);
+            unlink(g_file_rx.part_path);
+            memset(&g_file_rx, 0, sizeof g_file_rx);
+            g_file_rx.fd = -1;
+        }
+
+        cache_init();
+
+        const char *base = strrchr(fname, '/');
+        base = base ? base + 1 : fname;
+        if (!*base)
+            base = "binary";
+
+        snprintf(g_file_rx.part_path, sizeof g_file_rx.part_path, "%s/%s.%s.part",
+                 cache_dir(), base, sha1);
+        snprintf(g_file_rx.final_path, sizeof g_file_rx.final_path, "%s/%s.%s",
+                 cache_dir(), base, sha1);
+
+        g_file_rx.fd = open(g_file_rx.part_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (g_file_rx.fd < 0) {
+            log_line("Failed to create '%s': %s", g_file_rx.part_path, strerror(errno));
+            break;
+        }
+
+        str_copy(g_file_rx.sha1, sizeof g_file_rx.sha1, sha1);
+        str_copy(g_file_rx.fname, sizeof g_file_rx.fname, base);
+        g_file_rx.expected_size = size;
+        g_file_rx.received_size = 0;
+        g_file_rx.in_progress = 1;
+        sha1_init(&g_file_rx.ctx);
+
+        log_line("Receiving binary '%s' (%s, %llu B)", base, sha1, (unsigned long long)size);
         break;
+    }
+    case MSG_S_FILE_CHUNK: {
+        char sha1[SHA1_HEX_LEN + 1];
+        rb_str(&r, sha1, sizeof sha1);
+        uint32_t chunk_len = 0;
+        const uint8_t *chunk_data = rb_blob(&r, &chunk_len);
+        if (r.err || !chunk_data) {
+            log_line("Malformed FILE_CHUNK");
+            break;
+        }
+
+        if (!g_file_rx.in_progress || strcmp(g_file_rx.sha1, sha1) != 0 || g_file_rx.fd < 0) {
+            log_line("Ignored unexpected FILE_CHUNK for sha1 %s", sha1);
+            break;
+        }
+
+        size_t written = 0;
+        while (written < chunk_len) {
+            ssize_t nw = write(g_file_rx.fd, chunk_data + written, chunk_len - written);
+            if (nw <= 0) {
+                log_line("Error writing to '%s': %s", g_file_rx.part_path, strerror(errno));
+                break;
+            }
+            written += (size_t)nw;
+        }
+
+        sha1_update(&g_file_rx.ctx, chunk_data, chunk_len);
+        g_file_rx.received_size += chunk_len;
+        break;
+    }
+    case MSG_S_FILE_END: {
+        char sha1[SHA1_HEX_LEN + 1];
+        rb_str(&r, sha1, sizeof sha1);
+        if (r.err) {
+            log_line("Malformed FILE_END");
+            break;
+        }
+
+        if (!g_file_rx.in_progress || strcmp(g_file_rx.sha1, sha1) != 0) {
+            log_line("Ignored unexpected FILE_END for sha1 %s", sha1);
+            break;
+        }
+
+        if (g_file_rx.fd >= 0) {
+            close(g_file_rx.fd);
+            g_file_rx.fd = -1;
+        }
+        g_file_rx.in_progress = 0;
+
+        uint8_t digest[20];
+        sha1_final(&g_file_rx.ctx, digest);
+        char hex[SHA1_HEX_LEN + 1];
+        sha1_hex(digest, hex);
+
+        if (strcasecmp(hex, sha1) != 0) {
+            log_line("SHA-1 mismatch for '%s': expected %s, got %s",
+                     g_file_rx.fname, sha1, hex);
+            unlink(g_file_rx.part_path);
+            break;
+        }
+
+        if (rename(g_file_rx.part_path, g_file_rx.final_path) < 0) {
+            log_line("Failed to rename '%s' to '%s': %s",
+                     g_file_rx.part_path, g_file_rx.final_path, strerror(errno));
+            unlink(g_file_rx.part_path);
+            break;
+        }
+
+        chmod(g_file_rx.final_path, 0755);
+        log_line("Verified SHA-1 and stored binary '%s' (%s, %llu B)",
+                 g_file_rx.fname, sha1, (unsigned long long)g_file_rx.received_size);
+        break;
+    }
     case MSG_S_CHECKPOINT_PUT:
         /* TODO(S14): keep the bytes in slot->pending_ckpt until ASSIGN;
          *   write them to <dir>/checkpoint/state before the job starts. */
         break;
-    case MSG_S_KILL:
-        /* TODO(S5C/S10/S14): u32 job_id, u8 reason -> runner_kill(s, reason) */
+    case MSG_S_KILL: {
+        uint32_t job_id = rb_u32(&r);
+        uint8_t reason = rb_u8(&r);
+        if (r.err) {
+            log_line("Malformed KILL");
+            break;
+        }
+        if (reason != KILL_CANCEL && reason != KILL_PREEMPT && reason != KILL_MIGRATE) {
+            log_line("KILL for Job %u with unknown reason %u", job_id, reason);
+            break;
+        }
+        job_slot_t *s = slot_find(job_id);
+        if (!s || !s->pid) {
+            log_line("KILL for Job %u, but it isn't running here", job_id);
+            break;
+        }
+        runner_kill(s, reason);
         break;
+    }
     case MSG_S_DRAIN_ACK:
         log_line("Scheduler acknowledged drain.");
         break;

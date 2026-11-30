@@ -18,6 +18,7 @@
 #define MAX_LOCAL_JOBS 64
 #define KILL_TIMEOUT   100   /* worker-internal kill reason: wall-clock deadline */
 #define KILL_MEMORY    101   /* worker-internal kill reason: macOS RSS limit    */
+#define JOB_SETUP_FAILED 125 /* child exit code when sandbox setup fails (5A) */
 
 typedef struct job_slot {
     int        used;

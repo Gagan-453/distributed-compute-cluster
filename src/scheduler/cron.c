@@ -1,6 +1,7 @@
 /* cron.c — recurring job templates (Section 12, Milestone 3). */
 #include "sched.h"
 #include "log.h"
+#include "sha1.h"
 
 void cron_tick(int64_t now)
 {

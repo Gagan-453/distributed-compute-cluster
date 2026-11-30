@@ -28,21 +28,57 @@ const char *signal_description(int sig)
 
 void diagnose(const job_slot_t *s, char *out, size_t n)
 {
-    (void)s;
-    /*
-     * TODO(S5E). Order matters:
-     *   1. s->kill_reason set -> the worker knows why:
-     *        KILL_TIMEOUT -> "Wall-clock timeout exceeded (%us limit)"
-     *        KILL_MEMORY  -> "Memory limit exceeded (%u MB)"
-     *        KILL_CANCEL / KILL_PREEMPT / KILL_MIGRATE -> say so
-     *   2. WIFSIGNALED: SIGXCPU also means "Wall-clock timeout exceeded"
-     *      (spec 5A step 3); otherwise
-     *      "Terminated by signal %d (%s)" with signal_description()
-     *   3. WIFEXITED and code != 0: "Exited with code %d", and for 127
-     *      add " (command not found)"
-     *   4. exit 0: "Completed successfully"
-     * Hint: a job that dies from RLIMIT_AS usually just fails malloc and
-     * exits/aborts itself — whatever it does, report what you see.
-     */
-    snprintf(out, n, "TODO: diagnosis not implemented");
+    if (!s || !out || n == 0)
+        return;
+
+    /* 1. Worker internal kill reasons */
+    if (s->kill_reason == KILL_TIMEOUT) {
+        snprintf(out, n, "Wall-clock timeout exceeded (%us limit)", s->spec.time_sec);
+        return;
+    }
+    if (s->kill_reason == KILL_MEMORY) {
+        snprintf(out, n, "Memory limit exceeded (%u MB)", s->spec.ram_mb);
+        return;
+    }
+    if (s->kill_reason == KILL_CANCEL) {
+        snprintf(out, n, "Cancelled on request");
+        return;
+    }
+    if (s->kill_reason == KILL_PREEMPT) {
+        snprintf(out, n, "Preempted by higher priority job");
+        return;
+    }
+    if (s->kill_reason == KILL_MIGRATE) {
+        snprintf(out, n, "Migrated to another worker");
+        return;
+    }
+
+    /* 2. Signals */
+    if (WIFSIGNALED(s->wstatus)) {
+        int sig = WTERMSIG(s->wstatus);
+        if (sig == SIGXCPU) {
+            snprintf(out, n, "Wall-clock timeout exceeded (%us limit)", s->spec.time_sec);
+        } else {
+            snprintf(out, n, "Terminated by signal %d (%s)", sig, signal_description(sig));
+        }
+        return;
+    }
+
+    /* 3. Exit status */
+    if (WIFEXITED(s->wstatus)) {
+        int code = WEXITSTATUS(s->wstatus);
+        if (code == 0) {
+            snprintf(out, n, "Completed successfully");
+        } else if (code == 127) {
+            snprintf(out, n, "Exited with code 127 (command not found)");
+        } else if (code == JOB_SETUP_FAILED) {
+            snprintf(out, n, "Exited with code %d (job setup failed on worker, see job output)",
+                     JOB_SETUP_FAILED);
+        } else {
+            snprintf(out, n, "Exited with code %d", code);
+        }
+        return;
+    }
+
+    snprintf(out, n, "Unknown status");
 }

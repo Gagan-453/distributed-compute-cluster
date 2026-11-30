@@ -3,6 +3,7 @@
 #include "log.h"
 #include "util.h"
 
+#include <stdio.h>
 #include <string.h>
 
 void on_worker_register(peer_t *p, msg_t *m)
@@ -84,10 +85,10 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         uint32_t job_id = rb_u32(&r), n;
         const uint8_t *d = rb_blob(&r, &n);
         job_t *j = job_get((int)job_id);
-        if (j && d)
+        if (j && d && n > 0)
             job_append_output(j, d, n);
-        /* TODO(S6): forward (job_id, bytes) as MSG_S_LOG_DATA to every
-         *   client whose follow_job == job_id. */
+        if (d && n > 0)
+            notify_log_data((int)job_id, d, n);
         break;
     }
     case MSG_W_JOB_DONE: {
@@ -110,7 +111,6 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         }
 
         (void)sig;
-        (void)kill_reason;
 
         job_t *j = job_get((int)job_id);
         if (!j) 
@@ -140,20 +140,32 @@ void handle_worker_msg(peer_t *p, msg_t *m)
             job_set_state(j, JOB_COMPLETED, "exit 0");
             notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
         } 
-        
+        else if ((outcome == OUTCOME_KILLED && kill_reason == KILL_CANCEL) || j->cancel_user[0])
+        {
+            char detail[128];
+            snprintf(detail, sizeof detail, "requested by %s", j->cancel_user[0] ? j->cancel_user : "user");
+            job_set_state(j, JOB_CANCELLED, detail);
+            if (j->cancel_user[0])
+                notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_user);
+            else
+                notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED.", j->id);
+        }
         else 
         {
             job_set_state(j, JOB_FAILED, diag);
             notify_user(j->user, "[Event] Job %d FAILED. Reason: %s.", j->id, diag);
         }
 
+        char footer[128];
+        snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
+        notify_log_end(j->id, footer);
+
         sched_request_pass();
         break;
     }
     case MSG_W_DRAIN:
-        /* TODO(S9): worker_set_state(w, W_DRAINING, "drain requested locally");
-         *   reply MSG_S_DRAIN_ACK. */
-        log_line("TODO: DRAIN from worker %d not handled yet", w->id);
+        worker_set_state(w, W_DRAINING, "drain requested locally");
+        conn_send_empty(w->conn, MSG_S_DRAIN_ACK);
         break;
     case MSG_W_CACHE_INV:
         /* TODO(S13): replace w's cached set with the list in the message. */

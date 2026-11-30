@@ -13,9 +13,14 @@
 #include "util.h"
 #include "spec.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 void sched_request_pass(void) { g.pass_requested = 1; }
+static void start_job_on(job_t *j, worker_t *w);
 
 /* ---------------- before looking at any job ---------------- */
 
@@ -147,66 +152,61 @@ static int worker_fits(const worker_t *w, const job_t *j)
 
 static worker_t *choose_worker(job_t *j)
 {
+    /*
+     * TODO(S4B step 2-3, S4D, S13, S14):
+     * candidates = workers where worker_fits(w, j)
+     * if j->migrated_from and another candidate exists, drop that worker
+     * pick best by: idle > cached binary > lower cpu_load > fewer njobs
+     * log the decision:
+     *   "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
+     */
     worker_t *best = NULL;
     worker_t *runner_up = NULL;
 
-    for (int i = 0; i < g.nworkers; i++) 
-    {
+    for (int i = 0; i < g.nworkers; i++) {
         worker_t *w = g.workers[i];
 
         if (!worker_fits(w, j)) continue;
 
-        if (!best) 
-        {
+        if (!best) {
             best = w;
             continue;
         }
 
         int w_is_better = 0;
 
-        if (w->cpu_load < best->cpu_load) 
-        {
+        if (w->cpu_load < best->cpu_load) {
             w_is_better = 1;
         }
-
-        else if (w->cpu_load == best->cpu_load) 
-        {
-            if (w->njobs < best->njobs) 
-            {
+        else if (w->cpu_load == best->cpu_load) {
+            if (w->njobs < best->njobs){
                 w_is_better = 1;
             }
         }
 
-        if (w_is_better) 
-        {
+        if (w_is_better) {
             runner_up = best;
             best = w;
-        } 
-        
-        else 
-        {
-            if (!runner_up) 
-            {
+        }
+        else {
+            if (!runner_up) {
                 runner_up = w;
             }
         }
     }
 
-    if (best) 
-    {
-        if (runner_up) 
-        {
-            log_line("Job %d -> Worker %d (chosen over %d: CPU %u%% vs %u%%)",j->id, best->id, runner_up->id, best->cpu_load, runner_up->cpu_load);
-        } 
-        
-        else 
-        {
+    if (best) {
+        if (runner_up) {
+            log_line("Job %d -> Worker %d (chosen over %d: CPU %u%% vs %u%%)",
+                     j->id, best->id, runner_up->id, best->cpu_load, runner_up->cpu_load);
+        }
+        else {
             log_line("Job %d -> Worker %d (CPU %u%%)", j->id, best->id, best->cpu_load);
         }
 
         return best;
     }
-    
+
     return NULL;
 }
 
@@ -301,28 +301,76 @@ static int try_preempt(job_t *j)
     return 0;
 }
 
+static void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname)
+{
+    int fd = open(j->spec.binary, O_RDONLY);
+    if (fd < 0) {
+        log_line("Failed to open binary '%s' for streaming to Worker %d: %s",
+                 j->spec.binary, w->id, strerror(errno));
+        return;
+    }
+
+    /* MSG_S_FILE_BEGIN: str sha1, str filename, u64 size */
+    wbuf_t b;
+    wb_init(&b);
+    wb_str(&b, j->sha1);
+    wb_str(&b, fname);
+    wb_u64(&b, j->file_size);
+    conn_send_wb(w->conn, MSG_S_FILE_BEGIN, &b);
+    wb_free(&b);
+
+    /* MSG_S_FILE_CHUNK: str sha1, blob bytes (<= 256 KB) */
+    uint8_t *buf = malloc(FILE_CHUNK_SIZE);
+    if (buf) {
+        ssize_t nr;
+        while ((nr = read(fd, buf, FILE_CHUNK_SIZE)) > 0) {
+            wb_init(&b);
+            wb_str(&b, j->sha1);
+            wb_blob(&b, buf, (uint32_t)nr);
+            conn_send_wb(w->conn, MSG_S_FILE_CHUNK, &b);
+            wb_free(&b);
+        }
+        free(buf);
+    }
+    close(fd);
+
+    /* MSG_S_FILE_END: str sha1 */
+    wb_init(&b);
+    wb_str(&b, j->sha1);
+    conn_send_wb(w->conn, MSG_S_FILE_END, &b);
+    wb_free(&b);
+
+    log_line("Streamed binary '%s' (%s, %llu B) to Worker %d",
+             fname, j->sha1, (unsigned long long)j->file_size, w->id);
+}
+
 static void start_job_on(job_t *j, worker_t *w)
 {
-    w->cores_free -= j->spec.cores;
-    w->ram_free   -= j->spec.ram_mb;
-    w->gpu_free   -= j->spec.gpu;
-    w->njobs++;
+    const char *fname = strrchr(j->spec.binary, '/');
+    fname = fname ? fname + 1 : j->spec.binary;
+    if (!*fname)
+        fname = "binary";
 
-    j->worker_id = w->id;
-    job_set_state(j, JOB_RUNNING, NULL);
+    /* If j->has_file == 1, stream MSG_S_FILE_BEGIN, chunks, and MSG_S_FILE_END */
+    uint8_t file_mode = FILE_NONE;
+    if (j->has_file) {
+        if (worker_cache_has(w, j->sha1)) {
+            file_mode = FILE_CACHED;
+        } else {
+            stream_binary_to_worker(w, j, fname);
+            worker_cache_add(w, j->sha1);
+            file_mode = FILE_SENT;
+        }
+    }
 
-    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
-
-    uint8_t file_mode = j->has_file ? FILE_SENT : FILE_NONE;
-
+    /* Send MSG_S_ASSIGN */
     wbuf_t b;
     wb_init(&b);
     wb_u32(&b, (uint32_t)j->id);
     spec_encode(&b, &j->spec);
     wb_u8(&b, file_mode);
     wb_str(&b, j->has_file ? j->sha1 : "");
-    wb_str(&b, j->spec.binary);
-
+    wb_str(&b, fname);
     conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
     wb_free(&b);
 
@@ -333,6 +381,29 @@ static void start_job_on(job_t *j, worker_t *w)
             g.jobs[i]->held_for_job = 0;
         }
     }
+
+    /* Deduct worker resources */
+    if (w->cores_free >= j->spec.cores)
+        w->cores_free -= j->spec.cores;
+    else
+        w->cores_free = 0;
+
+    if (w->ram_free >= j->spec.ram_mb)
+        w->ram_free -= j->spec.ram_mb;
+    else
+        w->ram_free = 0;
+
+    if (w->gpu_free >= j->spec.gpu)
+        w->gpu_free -= j->spec.gpu;
+    else
+        w->gpu_free = 0;
+
+    w->njobs++;
+
+    /* Mark job RUNNING */
+    j->worker_id = w->id;
+    job_set_state(j, JOB_RUNNING, "assigned to worker");
+    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
 }
 
 /* ---------------- the pass ---------------- */

@@ -252,6 +252,29 @@ static void handle_sigint(void)
     show_prompt();
 }
 
+static int client_reconnect(void)
+{
+    printf("\n[Client] Lost connection to scheduler. Reconnecting...\n");
+    if (C.conn) {
+        conn_free(C.conn);
+        C.conn = NULL;
+    }
+    C.awaiting = 0;
+    C.following = 0;
+
+    if (connect_scheduler() < 0) {
+        fprintf(stderr, "[Client] Reconnect failed: scheduler unreachable.\n");
+        return -1;
+    }
+    if (send_login() < 0) {
+        fprintf(stderr, "[Client] Reconnect failed: login rejected.\n");
+        return -1;
+    }
+    printf("Logged in as %s.\n", C.user);
+    show_prompt();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     memset(&C, 0, sizeof C);
@@ -294,12 +317,9 @@ int main(int argc, char **argv)
                 msg_free(&m);
             }
             if (rr == 0 || rr == -1) {
-                printf("\n[Client] Lost connection to scheduler.\n");
-                /* TODO(S2C/S3): rediscover (discovery, then fallback), reconnect,
-                 *   and resend C.user automatically WITHOUT prompting:
-                 *   conn_free(C.conn); connect_scheduler(); send_login();
-                 *   Reset awaiting/following. Exit only if that fails. */
-                break;
+                if (client_reconnect() < 0)
+                    break;
+                continue;
             }
         }
 
@@ -318,8 +338,9 @@ int main(int argc, char **argv)
         }
 
         if (conn_flush(C.conn) < 0) {
-            printf("\n[Client] Lost connection to scheduler.\n");
-            break;
+            if (client_reconnect() < 0)
+                break;
+            continue;
         }
     }
 out:

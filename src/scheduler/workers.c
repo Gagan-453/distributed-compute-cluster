@@ -169,6 +169,9 @@ void workers_check_heartbeats(int64_t now)
 void worker_connection_lost(worker_t *w)
 {
     log_line("Worker %d connection closed", w->id);
+    if (w->state == W_DRAINING) {
+        worker_set_state(w, W_DEAD, "drained cleanly");
+    }
 
     // Scenario A: Clean Exit
     if (w->state == W_DRAINING) 
@@ -196,4 +199,5 @@ void worker_connection_lost(worker_t *w)
 
         w->last_hb_ms = now_ms() - (DEAD_AFTER_MISSES * HEARTBEAT_INTERVAL_MS);
     }
+    w->conn = NULL;
 }

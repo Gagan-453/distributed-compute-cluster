@@ -85,7 +85,6 @@ void wb_str(wbuf_t *b, const char *s)
     wb_blob(b, s, (uint32_t)n);
 }
 
-/* ------------------------------------------------------------------ */
 
 void rb_init(rbuf_t *r, const void *p, size_t len)
 {
