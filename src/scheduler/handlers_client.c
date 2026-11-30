@@ -189,7 +189,14 @@ static void on_status(peer_t *p, msg_t *m)
     /* TODO(S5D): RUNNING -> current RAM / limit, page faults, CPU time;
      *   finished -> peak RAM.
      * TODO(S5E): FAILED -> diagnosis (j->reason).
-     * TODO(S14): latest checkpoint: number, size, age. */
+     */
+
+    if (j->ckpt_len > 0) 
+    {
+        int64_t age_sec = (now_ms() - j->ckpt_ms) / 1000;
+        sb_printf(&s, "[Job %d] Latest Checkpoint: #%d (%u bytes, %llds ago)\n",j->id, j->ckpt_seq, j->ckpt_len, (long long)age_sec);
+    }
+
     if (j->worker_id > 0)
         sb_printf(&s, "[Job %d] Assigned to: Worker %d\n", j->id, j->worker_id);
     else
@@ -350,6 +357,58 @@ static void on_cancel(peer_t *p, msg_t *m)
     return;
 }
 
+static void on_migrate(peer_t *p, msg_t *m)
+{
+    rbuf_t r;
+    rb_init(&r, m->data, m->len);
+    uint32_t id = rb_u32(&r);
+
+    if (r.err) 
+    {
+        reply_error(p->conn, "malformed migrate request");
+        return;
+    }
+
+    job_t *j = job_get((int)id);
+
+    if (!j) 
+    {
+        reply_error(p->conn, "no such job %u", id);
+        return;
+    }
+
+    if (j->state != JOB_RUNNING) 
+    {
+        reply_error(p->conn, "job %u is not RUNNING", id);
+        return;
+    }
+
+    worker_t *w = worker_get(j->worker_id);
+    if (w && w->conn && !w->conn->closed) 
+    {
+        wbuf_t b;
+        wb_init(&b);
+        wb_u32(&b, (uint32_t)j->id);
+        wb_u8(&b, (uint8_t)KILL_MIGRATE);
+        conn_send_wb(w->conn, MSG_S_KILL, &b);
+        wb_free(&b);
+
+        w->cores_free += j->spec.cores;
+        w->ram_free   += j->spec.ram_mb;
+        w->gpu_free   += j->spec.gpu;
+        if (w->njobs > 0) w->njobs--;
+    }
+
+    j->migrated_from = w ? w->id : 0;
+    j->worker_id     = -1;
+    job_set_state(j, JOB_QUEUED, "migrating");
+
+    reply_text(p->conn, "Migrating Job %u off Worker %d. It will resume from checkpoint #%d.",j->id, w ? w->id : 0, j->ckpt_seq);
+    notify_user(j->user, "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",j->id, w ? w->id : 0, j->ckpt_seq);
+
+    sched_request_pass();
+}
+
 void handle_client_msg(peer_t *p, msg_t *m)
 {
     switch (m->type) {
@@ -373,7 +432,7 @@ void handle_client_msg(peer_t *p, msg_t *m)
         on_cancel(p, m);
         break;
     case MSG_C_MIGRATE:
-        reply_todo(p, "migrate");          /* TODO(S14) */
+        on_migrate(p,m);
         break;
     case MSG_C_CRONS:
         on_crons(p);
