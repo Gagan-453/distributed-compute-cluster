@@ -5,6 +5,7 @@
  */
 #include "worker.h"
 #include "util.h"
+#include "log.h"
 
 #include <dirent.h>
 #include <stdio.h>

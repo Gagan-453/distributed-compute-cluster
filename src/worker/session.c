@@ -87,9 +87,6 @@ static void send_heartbeat(void)
         // Section 5D: refresh live numbers.
         if (!s->exited) {
             proc_sample(s->pid, &s->rss_kb, &s->page_faults, &s->cpu_ms);
-            log_line("Job %u: rss=%lluKB faults=%llu cpu=%llums", s->job_id,
-            (unsigned long long)s->rss_kb, (unsigned long long)s->page_faults,
-            (unsigned long long)s->cpu_ms);
         }
             
         if (s->rss_kb > s->peak_rss_kb)
@@ -159,10 +156,6 @@ static void handle_stdin_line(const char *line)
         printf("commands: drain, help\n");
     else if (line[0])
         printf("unknown command '%s' (try: drain)\n", line);
-    else if (!strncmp(line, "kill ", 5)) { 
-        job_slot_t *s = slot_find((uint32_t)atoi(line + 5));
-        if (s) runner_kill(s, KILL_CANCEL);
-    }
     if (isatty(STDIN_FILENO)) {
         printf("worker> ");
         fflush(stdout);
