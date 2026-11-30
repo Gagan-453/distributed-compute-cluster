@@ -281,15 +281,34 @@ static void on_status(peer_t *p, msg_t *m)
     sb_init(&s);
     sb_printf(&s, "[Job %d] Status: %s\n", j->id, job_state_str(j->state));
     sb_printf(&s, "[Job %d] User: %s\n", j->id, j->user);
-    /* TODO(S5D): RUNNING -> current RAM / limit, page faults, CPU time;
-     * finished -> peak RAM.
-     * TODO(S5E): FAILED -> diagnosis (j->reason).
-     */
 
-    if (j->ckpt_len > 0) {
+    /* Section 5D: resource telemetry */
+    if (j->state == JOB_RUNNING) {
+        sb_printf(&s, "[Job %d] Current RAM: %lluMB / %uMB Limit\n",
+                  j->id, (unsigned long long)(j->rss_kb / 1024), j->spec.ram_mb);
+        sb_printf(&s, "[Job %d] Page Faults: %llu\n",
+                  j->id, (unsigned long long)j->page_faults);
+        sb_printf(&s, "[Job %d] CPU Time: %.1fs\n",
+                  j->id, (double)j->cpu_ms / 1000.0);
+    } else if (j->peak_rss_kb > 0) {
+        sb_printf(&s, "[Job %d] Peak RAM: %lluMB\n",
+                  j->id, (unsigned long long)(j->peak_rss_kb / 1024));
+    }
+
+    /* Section 5E: failure/cancellation diagnosis */
+    if (j->reason[0] &&
+        (j->state == JOB_FAILED || j->state == JOB_FAILED_PERMANENT ||
+         j->state == JOB_CANCELLED)) {
+        sb_printf(&s, "[Job %d] Diagnosis: %s\n", j->id, j->reason);
+    }
+
+    /* Section 14: checkpoint info */
+    if (j->ckpt_seq > 0) {
         int64_t age_sec = (now_ms() - j->ckpt_ms) / 1000;
         sb_printf(&s, "[Job %d] Latest Checkpoint: #%d (%u bytes, %llds ago)\n",
                   j->id, j->ckpt_seq, j->ckpt_len, (long long)age_sec);
+    } else if (j->state == JOB_RUNNING) {
+        sb_printf(&s, "[Job %d] Checkpoint: none yet\n", j->id);
     }
 
     if (j->worker_id > 0)
