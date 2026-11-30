@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 void on_worker_register(peer_t *p, msg_t *m)
 {
@@ -175,7 +176,7 @@ void handle_worker_msg(peer_t *p, msg_t *m)
          *   ASSIGN again with FILE_SENT. Not a failed attempt. */
         break;
     case MSG_W_CHECKPOINT: {
-        
+
         rbuf_t r;
         rb_init(&r, m->data, m->len);
 

@@ -152,21 +152,29 @@ static int worker_fits(const worker_t *w, const job_t *j)
 
 static worker_t *choose_worker(job_t *j)
 {
-    /*
-     * TODO(S4B step 2-3, S4D, S13, S14):
-     * candidates = workers where worker_fits(w, j)
-     * if j->migrated_from and another candidate exists, drop that worker
-     * pick best by: idle > cached binary > lower cpu_load > fewer njobs
-     * log the decision:
-     *   "Job 5 -> Worker 1002 (chosen over 1001: CPU 8% vs 61%)"
-     */
     worker_t *best = NULL;
     worker_t *runner_up = NULL;
+
+    int other_fits = 0;
+    if (j->migrated_from > 0) 
+    {
+        for (int i = 0; i < g.nworkers; i++) 
+        {
+            worker_t *w = g.workers[i];
+            if (w->id != j->migrated_from && worker_fits(w, j)) 
+            {
+                other_fits = 1;
+                break;
+            }
+        }
+    }
 
     for (int i = 0; i < g.nworkers; i++) {
         worker_t *w = g.workers[i];
 
         if (!worker_fits(w, j)) continue;
+
+        if (other_fits && w->id == j->migrated_from) continue;
 
         if (!best) {
             best = w;
@@ -189,7 +197,7 @@ static worker_t *choose_worker(job_t *j)
             best = w;
         }
         else {
-            if (!runner_up) {
+            if (!runner_up || w->cpu_load << runner_up->cpu_load) {
                 runner_up = w;
             }
         }
@@ -346,6 +354,19 @@ static void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname)
 
 static void start_job_on(job_t *j, worker_t *w)
 {
+    if (j->ckpt && j->ckpt_len > 0) 
+    {
+        wbuf_t b;
+        wb_init(&b);
+        wb_u32(&b, (uint32_t)j->id);
+        wb_blob(&b, j->ckpt, j->ckpt_len);
+        conn_send_wb(w->conn, MSG_S_CHECKPOINT_PUT, &b);
+        wb_free(&b);
+        log_line("Sent checkpoint #%d (%u B) for Job %d to Worker %d",j->ckpt_seq, j->ckpt_len, j->id, w->id);
+    }
+
+    j->migrated_from = 0;
+
     const char *fname = strrchr(j->spec.binary, '/');
     fname = fname ? fname + 1 : j->spec.binary;
     if (!*fname)
@@ -403,7 +424,16 @@ static void start_job_on(job_t *j, worker_t *w)
     /* Mark job RUNNING */
     j->worker_id = w->id;
     job_set_state(j, JOB_RUNNING, "assigned to worker");
-    notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
+    
+    if (j->attempts > 1) 
+    {
+        notify_user(j->user, "[Event] Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
+    } 
+    
+    else 
+    {
+        notify_user(j->user, "[Event] Job %d RUNNING on Worker %d.", j->id, w->id);
+    }
 }
 
 /* ---------------- the pass ---------------- */

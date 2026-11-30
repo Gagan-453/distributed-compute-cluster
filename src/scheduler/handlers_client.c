@@ -20,7 +20,7 @@ static void send_submit_resp(conn_t *c, submit_result_t code, uint32_t id, const
     wb_free(&b);
 }
 
-static void reply_todo(peer_t *p, const char *what)
+static void __attribute__((unused)) reply_todo(peer_t *p, const char *what)
 {
     reply_error(p->conn, "'%s' is not implemented yet", what);
 }
