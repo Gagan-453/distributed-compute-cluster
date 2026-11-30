@@ -91,6 +91,8 @@ int         cache_list(char (*out)[SHA1_HEX_LEN + 1], int max);
 int         cache_lookup(const char *sha1, char *path_out, size_t n);
 void cache_touch(const char *path);
 int cache_evict(const char *keep_sha1);
+int is_sha1_hex(const char *s);
+const char *sha1_from_name(const char *name);
 
 /* checkpoint.c */
 void checkpoint_poll(void);

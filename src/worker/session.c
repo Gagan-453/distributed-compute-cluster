@@ -234,6 +234,10 @@ static void handle_sched_msg(msg_t *m)
             log_line("Malformed FILE_BEGIN");
             break;
         }
+        if (!is_sha1_hex(sha1)) {
+            log_line("FILE_BEGIN with invalid sha1, ignored");
+            break;
+        }
 
         /* Clean up any interrupted previous transfer */
         if (g_file_rx.in_progress) {

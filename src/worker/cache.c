@@ -15,6 +15,24 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <ctype.h>
+
+int is_sha1_hex(const char *s) {
+    // 40 hex characters?
+    for (int i = 0; i < SHA1_HEX_LEN; i++)
+        if (!isxdigit((unsigned char)s[i]))
+            return 0;
+    return s[SHA1_HEX_LEN] == '\0';
+}
+
+const char *sha1_from_name(const char *name)
+{
+    size_t len = strlen(name);
+    if (name[0] == '.' || len < SHA1_HEX_LEN + 2 || name[len - SHA1_HEX_LEN - 1] != '.')
+        return NULL;
+    const char *hex = name + len - SHA1_HEX_LEN;
+    return is_sha1_hex(hex) ? hex : NULL;
+}
 
 const char *cache_dir(void)
 {
@@ -36,67 +54,38 @@ int cache_init(void)
     return mkdir_p(cache_dir(), 0755);
 }
 
-int cache_list(char (*out)[SHA1_HEX_LEN + 1], int max)
-{
+int cache_list(char (*out)[SHA1_HEX_LEN + 1], int max) {
     if (!out || max <= 0)
         return 0;
     DIR *dir = opendir(cache_dir());
     if (!dir)
         return 0;
-
     int count = 0;
     struct dirent *dp;
     while ((dp = readdir(dir)) != NULL && count < max) {
-        if (dp->d_name[0] == '.')
-            continue;
-        size_t len = strlen(dp->d_name);
-        /* Ignore .part files */
-        if (len > 5 && strcmp(dp->d_name + len - 5, ".part") == 0)
-            continue;
-        /* Look for .<40-hex-sha1> at the end */
-        if (len >= SHA1_HEX_LEN + 1 && dp->d_name[len - SHA1_HEX_LEN - 1] == '.') {
-            const char *hex = dp->d_name + len - SHA1_HEX_LEN;
-            int is_hex = 1;
-            for (int i = 0; i < SHA1_HEX_LEN; i++) {
-                char c = hex[i];
-                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-                    is_hex = 0;
-                    break;
-                }
-            }
-            if (is_hex) {
-                str_copy(out[count], SHA1_HEX_LEN + 1, hex);
-                count++;
-            }
-        }
+        const char *hex = sha1_from_name(dp->d_name);
+        if (hex)
+            str_copy(out[count++], SHA1_HEX_LEN + 1, hex);
     }
     closedir(dir);
     return count;
 }
 
-int cache_lookup(const char *sha1, char *path_out, size_t n)
-{
+int cache_lookup(const char *sha1, char *path_out, size_t n) {
     if (!sha1 || !*sha1)
         return -1;
     DIR *dir = opendir(cache_dir());
     if (!dir)
         return -1;
-
     struct dirent *dp;
     int found = 0;
     while ((dp = readdir(dir)) != NULL) {
-        if (dp->d_name[0] == '.')
-            continue;
-        size_t len = strlen(dp->d_name);
-        if (len > 5 && strcmp(dp->d_name + len - 5, ".part") == 0)
-            continue;
-        if (len >= SHA1_HEX_LEN + 1 && dp->d_name[len - SHA1_HEX_LEN - 1] == '.') {
-            if (strcasecmp(dp->d_name + len - SHA1_HEX_LEN, sha1) == 0) {
-                if (path_out && n > 0)
-                    snprintf(path_out, n, "%s/%s", cache_dir(), dp->d_name);
-                found = 1;
-                break;
-            }
+        const char *hex = sha1_from_name(dp->d_name);
+        if (hex && strcasecmp(hex, sha1) == 0) {
+            if (path_out && n > 0)
+                snprintf(path_out, n, "%s/%s", cache_dir(), dp->d_name);
+            found = 1;
+            break;
         }
     }
     closedir(dir);
@@ -150,17 +139,16 @@ int cache_evict(const char *keep_sha1) {
         return 0;
     struct dirent *dp;
     while ((dp = readdir(dir)) != NULL && nf < MAX_CACHE_FILES) {
-        size_t len = strlen(dp->d_name);
-        if (dp->d_name[0] == '.' || len < SHA1_HEX_LEN + 2 ||
-            dp->d_name[len - SHA1_HEX_LEN - 1] != '.')
-            continue;
+        const char *hex = sha1_from_name(dp->d_name);
+        if (!hex)
+            continue; 
         char path[PATH_MAX_LEN];
         snprintf(path, sizeof path, "%s/%s", cache_dir(), dp->d_name);
         struct stat st;
         if (stat(path, &st) < 0 || !S_ISREG(st.st_mode))
             continue;
         str_copy(f[nf].name, sizeof f[nf].name, dp->d_name);
-        str_copy(f[nf].sha1, sizeof f[nf].sha1, dp->d_name + len - SHA1_HEX_LEN);
+        str_copy(f[nf].sha1, sizeof f[nf].sha1, hex);
         f[nf].size = (uint64_t)st.st_size;
         f[nf].used_ns = ST_MTIME_NS(st);
         f[nf].gone = 0;
