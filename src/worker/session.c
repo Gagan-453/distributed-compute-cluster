@@ -29,6 +29,7 @@ static struct {
     char final_path[PATH_MAX_LEN];
     uint64_t expected_size;
     uint64_t received_size;
+    int failed;
     sha1_ctx_t ctx;
 } g_file_rx;
 
@@ -265,6 +266,7 @@ static void handle_sched_msg(msg_t *m)
         str_copy(g_file_rx.fname, sizeof g_file_rx.fname, base);
         g_file_rx.expected_size = size;
         g_file_rx.received_size = 0;
+        g_file_rx.failed = 0;
         g_file_rx.in_progress = 1;
         sha1_init(&g_file_rx.ctx);
 
@@ -281,6 +283,8 @@ static void handle_sched_msg(msg_t *m)
             break;
         }
 
+        if (g_file_rx.in_progress && g_file_rx.failed)
+            break;            /* already gave up on this file; skip the rest quietly */
         if (!g_file_rx.in_progress || strcmp(g_file_rx.sha1, sha1) != 0 || g_file_rx.fd < 0) {
             log_line("Ignored unexpected FILE_CHUNK for sha1 %s", sha1);
             break;
@@ -289,12 +293,20 @@ static void handle_sched_msg(msg_t *m)
         size_t written = 0;
         while (written < chunk_len) {
             ssize_t nw = write(g_file_rx.fd, chunk_data + written, chunk_len - written);
+            if (nw < 0 && errno == EINTR)
+                continue;
             if (nw <= 0) {
                 log_line("Error writing to '%s': %s", g_file_rx.part_path, strerror(errno));
+                g_file_rx.failed = 1;     /* the file on disk is now incomplete */
+                close(g_file_rx.fd);
+                g_file_rx.fd = -1;
+                unlink(g_file_rx.part_path);
                 break;
             }
             written += (size_t)nw;
         }
+        if (g_file_rx.failed)
+            break; 
 
         sha1_update(&g_file_rx.ctx, chunk_data, chunk_len);
         g_file_rx.received_size += chunk_len;
@@ -318,6 +330,15 @@ static void handle_sched_msg(msg_t *m)
             g_file_rx.fd = -1;
         }
         g_file_rx.in_progress = 0;
+
+        if (g_file_rx.failed || g_file_rx.received_size != g_file_rx.expected_size) {
+            log_line("Transfer of '%s' failed (%llu of %llu B), discarded", g_file_rx.fname,
+                     (unsigned long long)g_file_rx.received_size,
+                     (unsigned long long)g_file_rx.expected_size);
+            unlink(g_file_rx.part_path);
+            g_file_rx.failed = 0;
+            break;
+        }
 
         uint8_t digest[20];
         sha1_final(&g_file_rx.ctx, digest);
