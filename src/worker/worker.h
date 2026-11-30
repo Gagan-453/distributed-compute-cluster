@@ -97,5 +97,17 @@ const char *sha1_from_name(const char *name);
 
 /* checkpoint.c */
 void checkpoint_poll(void);
+void checkpoint_check(job_slot_t *s);
+int  checkpoint_keep(uint32_t job_id, const uint8_t *data, uint32_t len);
+int  checkpoint_install(job_slot_t *s);
+
+#define MAX_CKPT_BYTES (64 * 1024)
+
+/* A file's mtime in nanoseconds (cache LRU, checkpoints). Needs <sys/stat.h>. */
+#ifdef __APPLE__
+#define ST_MTIME_NS(st) ((int64_t)(st).st_mtimespec.tv_sec * 1000000000LL + (st).st_mtimespec.tv_nsec)
+#else
+#define ST_MTIME_NS(st) ((int64_t)(st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
+#endif
 
 #endif /* OSN_WORKER_H */

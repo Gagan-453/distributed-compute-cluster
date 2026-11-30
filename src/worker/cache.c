@@ -99,14 +99,6 @@ void cache_touch(const char *path) {
         log_line("WARNING: cannot update last-used time of %s", path);
 }
 
-
-/* A file's mtime in nanoseconds */
-#ifdef __APPLE__
-#define ST_MTIME_NS(st) ((int64_t)(st).st_mtimespec.tv_sec * 1000000000LL + (st).st_mtimespec.tv_nsec)
-#else
-#define ST_MTIME_NS(st) ((int64_t)(st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
-#endif
-
 #define MAX_CACHE_FILES 1024
 
 /* Is any job on this worker using the program with this hash? */

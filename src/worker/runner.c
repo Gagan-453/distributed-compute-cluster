@@ -188,6 +188,9 @@ int runner_start(job_slot_t *s, const char *cached_binary)
     const char *base = strrchr(s->spec.binary, '/');
     base = base ? base + 1 : s->spec.binary;
 
+    if (checkpoint_install(s) < 0)
+        return -1;
+
     pid_t pid = fork();
     if (pid < 0) {
         log_line("fork failed for job %u: %s", s->job_id, strerror(errno));
@@ -234,6 +237,8 @@ int runner_start(job_slot_t *s, const char *cached_binary)
                 chown("output.log", nob_uid, nob_gid) < 0 ||
                 (cached_binary && chown(base, nob_uid, nob_gid) < 0))
                 child_die("chown");
+            if (chown("checkpoint/state", nob_uid, nob_gid) < 0 && errno != ENOENT)
+                child_die("chown checkpoint"); /* ENOENT = no checkpoint: fine */
         }
 
         // drop privileges: groups, then gid, then uid
@@ -321,8 +326,19 @@ void runner_enforce_limits(int64_t now)
 {
     for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
         job_slot_t *s = &W.jobs[i];
-        if (!s->used || !s->pid || s->exited || s->kill_reason) // kill_reason 0 = not killed yet
+        if (!s->used || !s->pid || s->exited)
             continue;
+
+        /* a migrated job got SIGTERM; if it is still alive 2 s later, force it */
+        if (s->kill_reason == KILL_MIGRATE && s->sigkill_at_ms && now >= s->sigkill_at_ms) {
+            kill(-s->pid, SIGKILL);
+            s->sigkill_at_ms = 0;              /* only once */
+            log_line("Job %u still running %d ms after SIGTERM: sent SIGKILL",
+                     s->job_id, MIGRATE_GRACE_MS);
+            continue;
+        }
+        if (s->kill_reason)
+            continue; 
 
         if (now >= s->deadline_ms) {
             s->kill_reason = KILL_TIMEOUT;
@@ -399,6 +415,8 @@ void runner_poll_output(void)
 
         if (!(was_exited && at_eof))
             continue;
+
+        checkpoint_check(s);
 
         char reason[256];
         diagnose(s, reason, sizeof reason);

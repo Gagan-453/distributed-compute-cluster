@@ -390,10 +390,17 @@ static void handle_sched_msg(msg_t *m)
             send_cache_inventory();
         break;
     }
-    case MSG_S_CHECKPOINT_PUT:
-        /* TODO(S14): keep the bytes in slot->pending_ckpt until ASSIGN;
-         *   write them to <dir>/checkpoint/state before the job starts. */
+    case MSG_S_CHECKPOINT_PUT: {
+        uint32_t job_id = rb_u32(&r);
+        uint32_t len = 0;
+        const uint8_t *data = rb_blob(&r, &len);
+        if (r.err || !data) {
+            log_line("Malformed CHECKPOINT_PUT");
+            break;
+        }
+        checkpoint_keep(job_id, data, len);
         break;
+    }
     case MSG_S_KILL: {
         uint32_t job_id = rb_u32(&r);
         uint8_t reason = rb_u8(&r);
