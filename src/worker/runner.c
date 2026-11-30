@@ -326,8 +326,19 @@ void runner_enforce_limits(int64_t now)
 {
     for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
         job_slot_t *s = &W.jobs[i];
-        if (!s->used || !s->pid || s->exited || s->kill_reason) // kill_reason 0 = not killed yet
+        if (!s->used || !s->pid || s->exited)
             continue;
+
+        /* a migrated job got SIGTERM; if it is still alive 2 s later, force it */
+        if (s->kill_reason == KILL_MIGRATE && s->sigkill_at_ms && now >= s->sigkill_at_ms) {
+            kill(-s->pid, SIGKILL);
+            s->sigkill_at_ms = 0;              /* only once */
+            log_line("Job %u still running %d ms after SIGTERM: sent SIGKILL",
+                     s->job_id, MIGRATE_GRACE_MS);
+            continue;
+        }
+        if (s->kill_reason)
+            continue; 
 
         if (now >= s->deadline_ms) {
             s->kill_reason = KILL_TIMEOUT;
