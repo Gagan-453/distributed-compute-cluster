@@ -9,7 +9,8 @@
  * enqueue a fresh copy of the job.  The queue cap (JOB_QUEUE_CAPACITY)
  * is intentionally bypassed for cron copies so they are never silently
  * dropped — matching the spec's "scheduler puts it back itself" rule.
- */
+ */#include "sha1.h"
+
 void cron_tick(int64_t now)
 {
     for (int i = 0; i < g.ncrons; i++) {
