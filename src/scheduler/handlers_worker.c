@@ -174,10 +174,34 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         /* TODO(S13): worker_cache_remove(w, sha1); resend full file, then
          *   ASSIGN again with FILE_SENT. Not a failed attempt. */
         break;
-    case MSG_W_CHECKPOINT:
-        /* TODO(S14): store latest checkpoint for the job (ckpt, ckpt_len,
-         *   ckpt_seq++, ckpt_ms = now). */
+    case MSG_W_CHECKPOINT: {
+        
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+
+        uint32_t job_id = rb_u32(&r);
+        uint32_t len = 0;
+        const uint8_t *blob = rb_blob(&r, &len);
+
+        if (r.err || !blob) break;
+
+        job_t *j = job_get((int)job_id);
+        if (!j) break;
+
+        free(j->ckpt);
+        j->ckpt = malloc(len > 0 ? len : 1);
+        if (j->ckpt && len > 0) 
+        {
+            memcpy(j->ckpt, blob, len);
+        }
+
+        j->ckpt_len = len;
+        j->ckpt_seq++;
+        j->ckpt_ms  = now_ms();
+
+        log_line("Job %d saved checkpoint #%d (%u bytes)", j->id, j->ckpt_seq, len);
         break;
+    }
     default:
         log_line("Worker %d sent unexpected %s", w->id, msg_type_str(m->type));
         break;
