@@ -120,6 +120,26 @@ static void send_cache_inventory(void)
     log_line("Cache: sent inventory to scheduler (%d programs)", n);
 }
 
+/* The job could not be started at all: report it as FAILED so the scheduler
+ * frees its resources instead of thinking it's RUNNING forever.
+ * Same JOB_DONE layout as runner_poll_output() (PROTOCOL.md). */
+static void report_start_failure(job_slot_t *s, const char *why)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, s->job_id);
+    wb_u8(&b, OUTCOME_FAILED);
+    wb_i32(&b, -1);          /* exit_code: never ran */
+    wb_i32(&b, 0);           /* signal: none */
+    wb_u8(&b, KILL_NONE);
+    wb_str(&b, why);
+    wb_u64(&b, 0);           /* peak RSS */
+    conn_send_wb(W.conn, MSG_W_JOB_DONE, &b);
+    wb_free(&b);
+    log_line("Job %u FAILED: %s", s->job_id, why);
+    slot_release(s);
+}
+
 static void begin_drain(const char *how)
 {
     if (W.draining)
@@ -193,7 +213,8 @@ static void handle_sched_msg(msg_t *m)
                 wb_free(&wb);
                 break;
             } else {
-                log_line("Warning: FILE_SENT but file not found in cache for sha1 %s", sha1);
+                report_start_failure(s, "Program transfer failed (file not stored on worker)");
+                break;
             }
         }
 
@@ -204,6 +225,8 @@ static void handle_sched_msg(msg_t *m)
             wb_u32(&wb, (uint32_t)s->pid);
             conn_send_wb(W.conn, MSG_W_JOB_STARTED, &wb);
             wb_free(&wb);
+        } else {
+            report_start_failure(s, "Worker could not start the job (see worker log)");
         }
         break;
     }
