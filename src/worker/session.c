@@ -29,13 +29,15 @@ static struct {
     char final_path[PATH_MAX_LEN];
     uint64_t expected_size;
     uint64_t received_size;
+    int failed;
     sha1_ctx_t ctx;
 } g_file_rx;
 
 int worker_register(void)
 {
     static char hashes[4096][SHA1_HEX_LEN + 1];
-    int n = cache_list(hashes, 4096);   /* Section 13: tell the scheduler what we have */
+    cache_evict(NULL);//trim first if the limit shrank since last run 
+    int n = cache_list(hashes, 4096); // tell the scheduler what we have 
 
     wbuf_t b;
     wb_init(&b);
@@ -86,9 +88,6 @@ static void send_heartbeat(void)
         // Section 5D: refresh live numbers.
         if (!s->exited) {
             proc_sample(s->pid, &s->rss_kb, &s->page_faults, &s->cpu_ms);
-            log_line("Job %u: rss=%lluKB faults=%llu cpu=%llums", s->job_id,
-            (unsigned long long)s->rss_kb, (unsigned long long)s->page_faults,
-            (unsigned long long)s->cpu_ms);
         }
             
         if (s->rss_kb > s->peak_rss_kb)
@@ -101,6 +100,52 @@ static void send_heartbeat(void)
     }
     conn_send_wb(W.conn, MSG_W_HEARTBEAT, &b);
     wb_free(&b);
+}
+
+// tell the scheduler which programs this worker still has.
+static void send_cache_inventory(void)
+{
+    static char hashes[4096][SHA1_HEX_LEN + 1];
+    int n = cache_list(hashes, 4096);
+
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, (uint32_t)n);
+    for (int i = 0; i < n; i++)
+        wb_str(&b, hashes[i]);
+    conn_send_wb(W.conn, MSG_W_CACHE_INV, &b);
+    wb_free(&b);
+    log_line("Cache: sent inventory to scheduler (%d programs)", n);
+}
+
+static void send_cache_miss(uint32_t job_id, const char *sha1)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, job_id);
+    wb_str(&b, sha1);
+    conn_send_wb(W.conn, MSG_W_CACHE_MISS, &b);
+    wb_free(&b);
+}
+
+/* The job could not be started at all: report it as FAILED so the scheduler
+ * frees its resources instead of thinking it's RUNNING forever.
+ * Same JOB_DONE layout as runner_poll_output() (PROTOCOL.md). */
+static void report_start_failure(job_slot_t *s, const char *why)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, s->job_id);
+    wb_u8(&b, OUTCOME_FAILED);
+    wb_i32(&b, -1);          /* exit_code: never ran */
+    wb_i32(&b, 0);           /* signal: none */
+    wb_u8(&b, KILL_NONE);
+    wb_str(&b, why);
+    wb_u64(&b, 0);           /* peak RSS */
+    conn_send_wb(W.conn, MSG_W_JOB_DONE, &b);
+    wb_free(&b);
+    log_line("Job %u FAILED: %s", s->job_id, why);
+    slot_release(s);
 }
 
 static void begin_drain(const char *how)
@@ -118,14 +163,10 @@ static void handle_stdin_line(const char *line)
 {
     if (!strcmp(line, "drain"))
         begin_drain("locally");
-    else if (!strncmp(line, "kill ", 5)) {
-        job_slot_t *s = slot_find((uint32_t)atoi(line + 5));
-        if (s)
-            runner_kill(s, KILL_CANCEL);
-    } else if (!strcmp(line, "help"))
-        printf("commands: drain, kill <job_id>, help\n");
+    else if (!strcmp(line, "help"))
+        printf("commands: drain, help\n");
     else if (line[0])
-        printf("unknown command '%s' (try: drain, kill <job_id>, help)\n", line);
+        printf("unknown command '%s' (try: drain)\n", line);
     if (isatty(STDIN_FILENO)) {
         printf("worker> ");
         fflush(stdout);
@@ -170,26 +211,34 @@ static void handle_sched_msg(msg_t *m)
             if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
                 exec_path = bin_path;
             } else if (file_mode == FILE_CACHED) {
+                /* scheduler thought we had it, but it's gone */
                 log_line("Cache miss for Job %u (sha1 %s)", job_id, sha1);
-                wbuf_t wb;
-                wb_init(&wb);
-                wb_u32(&wb, job_id);
-                wb_str(&wb, sha1);
-                conn_send_wb(W.conn, MSG_W_CACHE_MISS, &wb);
-                wb_free(&wb);
+                send_cache_miss(job_id, sha1);
+                break;
+            } else if (s->transfer_retries == 0) {
+                /* just sent, but not stored, ask once more */
+                s->transfer_retries = 1;
+                log_line("Job %u: program not stored after transfer, asking for it again", job_id);
+                send_cache_miss(job_id, sha1);
                 break;
             } else {
-                log_line("Warning: FILE_SENT but file not found in cache for sha1 %s", sha1);
+                // failed twice
+                report_start_failure(s, "Program transfer failed twice (file not stored on worker)");
+                break;
             }
         }
 
         if (runner_start(s, exec_path) == 0) {
+            if (exec_path)
+                cache_touch(exec_path);
             wbuf_t wb;
             wb_init(&wb);
             wb_u32(&wb, job_id);
             wb_u32(&wb, (uint32_t)s->pid);
             conn_send_wb(W.conn, MSG_W_JOB_STARTED, &wb);
             wb_free(&wb);
+        } else {
+            report_start_failure(s, "Worker could not start the job (see worker log)");
         }
         break;
     }
@@ -201,6 +250,10 @@ static void handle_sched_msg(msg_t *m)
         uint64_t size = rb_u64(&r);
         if (r.err) {
             log_line("Malformed FILE_BEGIN");
+            break;
+        }
+        if (!is_sha1_hex(sha1)) {
+            log_line("FILE_BEGIN with invalid sha1, ignored");
             break;
         }
 
@@ -235,6 +288,7 @@ static void handle_sched_msg(msg_t *m)
         str_copy(g_file_rx.fname, sizeof g_file_rx.fname, base);
         g_file_rx.expected_size = size;
         g_file_rx.received_size = 0;
+        g_file_rx.failed = 0;
         g_file_rx.in_progress = 1;
         sha1_init(&g_file_rx.ctx);
 
@@ -251,6 +305,8 @@ static void handle_sched_msg(msg_t *m)
             break;
         }
 
+        if (g_file_rx.in_progress && g_file_rx.failed)
+            break;            /* already gave up on this file; skip the rest quietly */
         if (!g_file_rx.in_progress || strcmp(g_file_rx.sha1, sha1) != 0 || g_file_rx.fd < 0) {
             log_line("Ignored unexpected FILE_CHUNK for sha1 %s", sha1);
             break;
@@ -259,12 +315,20 @@ static void handle_sched_msg(msg_t *m)
         size_t written = 0;
         while (written < chunk_len) {
             ssize_t nw = write(g_file_rx.fd, chunk_data + written, chunk_len - written);
+            if (nw < 0 && errno == EINTR)
+                continue;
             if (nw <= 0) {
                 log_line("Error writing to '%s': %s", g_file_rx.part_path, strerror(errno));
+                g_file_rx.failed = 1;     /* the file on disk is now incomplete */
+                close(g_file_rx.fd);
+                g_file_rx.fd = -1;
+                unlink(g_file_rx.part_path);
                 break;
             }
             written += (size_t)nw;
         }
+        if (g_file_rx.failed)
+            break; 
 
         sha1_update(&g_file_rx.ctx, chunk_data, chunk_len);
         g_file_rx.received_size += chunk_len;
@@ -289,6 +353,15 @@ static void handle_sched_msg(msg_t *m)
         }
         g_file_rx.in_progress = 0;
 
+        if (g_file_rx.failed || g_file_rx.received_size != g_file_rx.expected_size) {
+            log_line("Transfer of '%s' failed (%llu of %llu B), discarded", g_file_rx.fname,
+                     (unsigned long long)g_file_rx.received_size,
+                     (unsigned long long)g_file_rx.expected_size);
+            unlink(g_file_rx.part_path);
+            g_file_rx.failed = 0;
+            break;
+        }
+
         uint8_t digest[20];
         sha1_final(&g_file_rx.ctx, digest);
         char hex[SHA1_HEX_LEN + 1];
@@ -311,6 +384,10 @@ static void handle_sched_msg(msg_t *m)
         chmod(g_file_rx.final_path, 0755);
         log_line("Verified SHA-1 and stored binary '%s' (%s, %llu B)",
                  g_file_rx.fname, sha1, (unsigned long long)g_file_rx.received_size);
+
+        /* keep the cache under its limit; never evict the file just stored */
+        if (cache_evict(sha1) > 0)
+            send_cache_inventory();
         break;
     }
     case MSG_S_CHECKPOINT_PUT:

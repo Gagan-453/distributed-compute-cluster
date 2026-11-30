@@ -39,6 +39,7 @@ typedef struct job_slot {
     uint8_t   *pending_ckpt;            /* CHECKPOINT_PUT that arrived before ASSIGN */
     uint32_t   pending_ckpt_len;
     uint64_t   rss_kb, peak_rss_kb, page_faults, cpu_ms;
+    int        transfer_retries;        /*re-requests after a failed transfer */
 } job_slot_t;
 
 typedef struct wstate {
@@ -89,6 +90,10 @@ uint64_t    cache_limit_bytes(void);
 int         cache_init(void);
 int         cache_list(char (*out)[SHA1_HEX_LEN + 1], int max);
 int         cache_lookup(const char *sha1, char *path_out, size_t n);
+void cache_touch(const char *path);
+int cache_evict(const char *keep_sha1);
+int is_sha1_hex(const char *s);
+const char *sha1_from_name(const char *name);
 
 /* checkpoint.c */
 void checkpoint_poll(void);
