@@ -188,6 +188,9 @@ int runner_start(job_slot_t *s, const char *cached_binary)
     const char *base = strrchr(s->spec.binary, '/');
     base = base ? base + 1 : s->spec.binary;
 
+    if (checkpoint_install(s) < 0)
+        return -1;
+
     pid_t pid = fork();
     if (pid < 0) {
         log_line("fork failed for job %u: %s", s->job_id, strerror(errno));
@@ -234,6 +237,8 @@ int runner_start(job_slot_t *s, const char *cached_binary)
                 chown("output.log", nob_uid, nob_gid) < 0 ||
                 (cached_binary && chown(base, nob_uid, nob_gid) < 0))
                 child_die("chown");
+            if (chown("checkpoint/state", nob_uid, nob_gid) < 0 && errno != ENOENT)
+                child_die("chown checkpoint"); /* ENOENT = no checkpoint: fine */
         }
 
         // drop privileges: groups, then gid, then uid
