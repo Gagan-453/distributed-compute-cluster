@@ -400,6 +400,8 @@ void runner_poll_output(void)
         if (!(was_exited && at_eof))
             continue;
 
+        checkpoint_check(s);
+
         char reason[256];
         diagnose(s, reason, sizeof reason);
         
