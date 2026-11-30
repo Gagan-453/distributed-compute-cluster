@@ -39,6 +39,7 @@ typedef struct job_slot {
     uint8_t   *pending_ckpt;            /* CHECKPOINT_PUT that arrived before ASSIGN */
     uint32_t   pending_ckpt_len;
     uint64_t   rss_kb, peak_rss_kb, page_faults, cpu_ms;
+    int        transfer_retries;        /*re-requests after a failed transfer */
 } job_slot_t;
 
 typedef struct wstate {

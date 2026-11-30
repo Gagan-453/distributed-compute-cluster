@@ -118,6 +118,16 @@ static void send_cache_inventory(void)
     log_line("Cache: sent inventory to scheduler (%d programs)", n);
 }
 
+static void send_cache_miss(uint32_t job_id, const char *sha1)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, job_id);
+    wb_str(&b, sha1);
+    conn_send_wb(W.conn, MSG_W_CACHE_MISS, &b);
+    wb_free(&b);
+}
+
 /* The job could not be started at all: report it as FAILED so the scheduler
  * frees its resources instead of thinking it's RUNNING forever.
  * Same JOB_DONE layout as runner_poll_output() (PROTOCOL.md). */
@@ -194,25 +204,29 @@ static void handle_sched_msg(msg_t *m)
         const char *exec_path = NULL;
 
         if (file_mode == FILE_SENT || file_mode == FILE_CACHED) {
-                if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
-                    exec_path = bin_path;
-                    cache_touch(exec_path);  //counts as used
+            if (cache_lookup(sha1, bin_path, sizeof bin_path) == 0) {
+                exec_path = bin_path;
             } else if (file_mode == FILE_CACHED) {
+                /* scheduler thought we had it, but it's gone */
                 log_line("Cache miss for Job %u (sha1 %s)", job_id, sha1);
-                wbuf_t wb;
-                wb_init(&wb);
-                wb_u32(&wb, job_id);
-                wb_str(&wb, sha1);
-                conn_send_wb(W.conn, MSG_W_CACHE_MISS, &wb);
-                wb_free(&wb);
+                send_cache_miss(job_id, sha1);
+                break;
+            } else if (s->transfer_retries == 0) {
+                /* just sent, but not stored, ask once more */
+                s->transfer_retries = 1;
+                log_line("Job %u: program not stored after transfer, asking for it again", job_id);
+                send_cache_miss(job_id, sha1);
                 break;
             } else {
-                report_start_failure(s, "Program transfer failed (file not stored on worker)");
+                // failed twice
+                report_start_failure(s, "Program transfer failed twice (file not stored on worker)");
                 break;
             }
         }
 
         if (runner_start(s, exec_path) == 0) {
+            if (exec_path)
+                cache_touch(exec_path);
             wbuf_t wb;
             wb_init(&wb);
             wb_u32(&wb, job_id);
