@@ -2,8 +2,11 @@
 #include "sched.h"
 #include "log.h"
 #include "util.h"
+#include "spec.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 void on_worker_register(peer_t *p, msg_t *m)
 {
@@ -60,7 +63,11 @@ static void on_heartbeat(worker_t *w, msg_t *m)
     }
     w->last_hb_ms = now_ms();
     w->missed = 0;
-    /* TODO(S4C): SUSPECTED -> ALIVE when a heartbeat arrives (not DRAINING/DEAD). */
+    
+    if (w->state == W_SUSPECTED)
+    {
+        worker_set_state(w,W_ALIVE,"heartbeat received");
+    }
     sched_request_pass();
 }
 
@@ -80,10 +87,10 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         uint32_t job_id = rb_u32(&r), n;
         const uint8_t *d = rb_blob(&r, &n);
         job_t *j = job_get((int)job_id);
-        if (j && d)
+        if (j && d && n > 0)
             job_append_output(j, d, n);
-        /* TODO(S6): forward (job_id, bytes) as MSG_S_LOG_DATA to every
-         *   client whose follow_job == job_id. */
+        if (d && n > 0)
+            notify_log_data((int)job_id, d, n);
         break;
     }
     case MSG_W_JOB_DONE: {
@@ -106,7 +113,6 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         }
 
         (void)sig;
-        (void)kill_reason;
 
         job_t *j = job_get((int)job_id);
         if (!j) 
@@ -136,32 +142,107 @@ void handle_worker_msg(peer_t *p, msg_t *m)
             job_set_state(j, JOB_COMPLETED, "exit 0");
             notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
         } 
-        
+        else if ((outcome == OUTCOME_KILLED && kill_reason == KILL_CANCEL) || j->cancel_user[0])
+        {
+            char detail[128];
+            snprintf(detail, sizeof detail, "requested by %s", j->cancel_user[0] ? j->cancel_user : "user");
+            job_set_state(j, JOB_CANCELLED, detail);
+            if (j->cancel_user[0])
+                notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_user);
+            else
+                notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED.", j->id);
+        }
         else 
         {
             job_set_state(j, JOB_FAILED, diag);
             notify_user(j->user, "[Event] Job %d FAILED. Reason: %s.", j->id, diag);
         }
 
+        char footer[128];
+        snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
+        notify_log_end(j->id, footer);
+
         sched_request_pass();
         break;
     }
     case MSG_W_DRAIN:
-        /* TODO(S9): worker_set_state(w, W_DRAINING, "drain requested locally");
-         *   reply MSG_S_DRAIN_ACK. */
-        log_line("TODO: DRAIN from worker %d not handled yet", w->id);
+        worker_set_state(w, W_DRAINING, "drain requested locally");
+        conn_send_empty(w->conn, MSG_S_DRAIN_ACK);
         break;
-    case MSG_W_CACHE_INV:
-        /* TODO(S13): replace w's cached set with the list in the message. */
+    case MSG_W_CACHE_INV: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+        uint32_t n = rb_u32(&r);
+        worker_cache_clear(w);
+        for (uint32_t i = 0; i < n && !r.err; i++) {
+            char sha1[SHA1_HEX_LEN + 1];
+            rb_str(&r, sha1, sizeof sha1);
+            if (!r.err && sha1[0])
+                worker_cache_add(w, sha1);
+        }
+        log_line("Worker %d cache inventory updated: %d binaries", w->id, w->ncached);
         break;
-    case MSG_W_CACHE_MISS:
-        /* TODO(S13): worker_cache_remove(w, sha1); resend full file, then
-         *   ASSIGN again with FILE_SENT. Not a failed attempt. */
+    }
+    case MSG_W_CACHE_MISS: {
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+        uint32_t job_id = rb_u32(&r);
+        char sha1[SHA1_HEX_LEN + 1];
+        rb_str(&r, sha1, sizeof sha1);
+        if (r.err) break;
+        log_line("Worker %d reported cache miss for Job %u (sha1 %s)", w->id, job_id, sha1);
+        worker_cache_remove(w, sha1);
+        job_t *j = job_get((int)job_id);
+        if (j && j->state == JOB_RUNNING && j->worker_id == w->id && j->has_file) {
+            const char *fname = strrchr(j->spec.binary, '/');
+            fname = fname ? fname + 1 : j->spec.binary;
+            if (!*fname) fname = "binary";
+
+            stream_binary_to_worker(w, j, fname);
+            worker_cache_add(w, j->sha1);
+
+            wbuf_t b;
+            wb_init(&b);
+            wb_u32(&b, (uint32_t)j->id);
+            spec_encode(&b, &j->spec);
+            wb_u8(&b, FILE_SENT);
+            wb_str(&b, j->sha1);
+            wb_str(&b, fname);
+            conn_send_wb(w->conn, MSG_S_ASSIGN, &b);
+            wb_free(&b);
+            log_line("Job %d: resent binary '%s' (sha1 %.8s...) to Worker %d after cache miss",
+                     j->id, fname, j->sha1, w->id);
+        }
         break;
-    case MSG_W_CHECKPOINT:
-        /* TODO(S14): store latest checkpoint for the job (ckpt, ckpt_len,
-         *   ckpt_seq++, ckpt_ms = now). */
+    }
+    case MSG_W_CHECKPOINT: {
+
+        rbuf_t r;
+        rb_init(&r, m->data, m->len);
+
+        uint32_t job_id = rb_u32(&r);
+        uint32_t len = 0;
+        const uint8_t *blob = rb_blob(&r, &len);
+
+        if (r.err || !blob) break;
+
+        job_t *j = job_get((int)job_id);
+        if (!j) break;
+
+        free(j->ckpt);
+        j->ckpt = malloc(len > 0 ? len : 1);
+        if (j->ckpt && len > 0) 
+        {
+            memcpy(j->ckpt, blob, len);
+        }
+
+        j->ckpt_len = len;
+        j->ckpt_seq++;
+        j->ckpt_ms  = now_ms();
+
+        log_line("Job %d saved checkpoint #%d (%u bytes)", j->id, j->ckpt_seq, len);
         break;
+    }
     default:
         log_line("Worker %d sent unexpected %s", w->id, msg_type_str(m->type));
         break;

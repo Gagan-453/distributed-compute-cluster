@@ -92,30 +92,112 @@ void worker_cache_clear(worker_t *w) { w->ncached = 0; }
 
 /* ---- Section 4C ---- */
 
+/* ---- Section 4C: Heartbeat checker ---- */
+
 void workers_check_heartbeats(int64_t now)
 {
-    (void)now;
-    /*
-     * TODO(S4C, Milestone 2):
-     *   for each worker not DEAD:
-     *     missed = (now - last_hb_ms) / HEARTBEAT_INTERVAL_MS
-     *     ALIVE     and missed >= SUSPECT_AFTER_MISSES -> SUSPECTED
-     *     SUSPECTED and missed >= DEAD_AFTER_MISSES    -> DEAD (+ rescue jobs)
-     *   (the "heartbeat arrives -> ALIVE" edge lives in the heartbeat handler)
-     *   Decide what DRAINING workers do when they miss heartbeats.
-     *   Request a scheduling pass after any rescue.
-     */
+    int need_pass = 0;
+
+    // Step 1: Loop Through All Workers
+    for (int i = 0; i < g.nworkers; i++) 
+    {
+        worker_t *w = g.workers[i];
+        if (w->state == W_DEAD) continue;
+
+        int missed = (int)((now - w->last_hb_ms) / HEARTBEAT_INTERVAL_MS);
+        w->missed = missed;
+
+        // Step 2: Transition ALIVE -> SUSPECTED 
+        if (w->state == W_ALIVE && missed >= SUSPECT_AFTER_MISSES) 
+        {
+            worker_set_state(w, W_SUSPECTED, "missed heartbeat");
+
+            for (int k = 0; k < g.njobs; k++) 
+            {
+                job_t *j = g.jobs[k];
+
+                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
+                {
+                    notify_user(j->user, "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
+                }
+            }
+        }
+
+        // Step 3: Transition SUSPECTED -> DEAD
+        else if (w->state == W_SUSPECTED && missed >= DEAD_AFTER_MISSES) 
+        {
+            worker_set_state(w, W_DEAD, "3 missed heartbeats");
+            need_pass = 1;
+            w->njobs = 0;
+
+            for (int k = 0; k < g.njobs; k++) 
+            {
+                job_t *j = g.jobs[k];
+
+                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
+                {
+                    notify_user(j->user, "[Event] WARNING: Worker %d DEAD.", w->id);
+
+                    job_set_state(j, JOB_LOST, "worker DEAD");
+
+                    j->attempts++;
+
+                    if (j->attempts >= MAX_JOB_ATTEMPTS) 
+                    {
+                        job_set_state(j, JOB_FAILED_PERMANENT, "exceeded retry limit");
+                        notify_user(j->user, "[Event] Job %d FAILED_PERMANENT.", j->id);
+                    }
+                    
+                    else 
+                    {
+                        j->worker_id = -1;
+                        job_set_state(j, JOB_QUEUED, "rescued");
+                        notify_user(j->user, "[Event] Job %d (attempt %d) moved back to QUEUED.",j->id, j->attempts);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4: Reschedule Rescued Jobs
+    if (need_pass) 
+    {
+        sched_request_pass();
+    }
 }
 
 void worker_connection_lost(worker_t *w)
 {
     log_line("Worker %d connection closed", w->id);
-    /*
-     * TODO(S4C / S9): a closed TCP connection is a strong signal.
-     *   - DRAINING worker that finished its jobs: a clean exit, nothing to
-     *     rescue. Mark it DEAD (or remove it from `nodes`) — your call.
-     *   - Otherwise: either declare it DEAD right away and rescue its jobs,
-     *     or leave it to the heartbeat timeout. Document which you chose.
-     *   Either way, w->conn becomes NULL after this returns: never send to it.
-     */
+    if (w->state == W_DRAINING) {
+        worker_set_state(w, W_DEAD, "drained cleanly");
+    }
+
+    // Scenario A: Clean Exit
+    if (w->state == W_DRAINING) 
+    {
+        worker_set_state(w, W_DEAD, "drain complete");
+        return;
+    }
+
+    // Scenario B: Sudden Crash
+    if (w->state != W_DEAD) 
+    {
+        if (w->state == W_ALIVE) 
+        {
+            worker_set_state(w, W_SUSPECTED, "connection closed unexpectedly");
+
+            for (int k = 0; k < g.njobs; k++) 
+            {
+                job_t *j = g.jobs[k];
+                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
+                {
+                    notify_user(j->user, "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
+                }
+            }
+        }
+
+        w->last_hb_ms = now_ms() - (DEAD_AFTER_MISSES * HEARTBEAT_INTERVAL_MS);
+    }
+    w->conn = NULL;
 }

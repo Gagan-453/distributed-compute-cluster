@@ -38,6 +38,9 @@ typedef struct job {
     int          exit_code;
     char         reason[256];
 
+    /* Section 5C */
+    char         cancel_user[USERNAME_MAX + 1];
+
     /* Section 6: last LOG_TAIL_BYTES of output */
     char        *tail;
     size_t       tail_len;
@@ -147,10 +150,13 @@ void notify_user(const char *user, const char *fmt, ...) __attribute__((format(p
 void reply_text(conn_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void reply_error(conn_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void reply_textbuf(conn_t *c, const char *text, size_t len);
+void notify_log_data(int job_id, const uint8_t *data, size_t len);
+void notify_log_end(int job_id, const char *footer);
 
 /* schedule.c */
 void sched_request_pass(void);
 void schedule_pass(void);
+void stream_binary_to_worker(worker_t *w, job_t *j, const char *fname);
 
 /* cron.c */
 void cron_tick(int64_t now);

@@ -1,4 +1,4 @@
-/* notify.c — sending text, errors and [Event]s to clients. */
+// notify.c — sending text, errors and [Event]s to clients
 #include "sched.h"
 #include "util.h"
 
@@ -55,4 +55,41 @@ void notify_user(const char *user, const char *fmt, ...)
             !strcmp(p->client->user, user))
             send_blob(p->conn, MSG_S_EVENT, buf, strlen(buf));
     }
+}
+
+// Forward live log chunks to clients following job_id (Section 6)
+void notify_log_data(int job_id, const uint8_t *data, size_t len)
+{
+    if (!data || len == 0)
+        return;
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, (uint32_t)job_id);
+    wb_blob(&b, data, (uint32_t)len);
+    for (int i = 0; i < g.npeers; i++) {
+        peer_t *p = g.peers[i];
+        if (p->kind == PEER_CLIENT && p->client && !p->conn->closed &&
+            p->client->follow_job == job_id) {
+            conn_send_wb(p->conn, MSG_S_LOG_DATA, &b);
+        }
+    }
+    wb_free(&b);
+}
+
+// End log streaming for clients following job_id with a footer (Section 6)
+void notify_log_end(int job_id, const char *footer)
+{
+    wbuf_t b;
+    wb_init(&b);
+    wb_u32(&b, (uint32_t)job_id);
+    wb_str(&b, footer ? footer : "");
+    for (int i = 0; i < g.npeers; i++) {
+        peer_t *p = g.peers[i];
+        if (p->kind == PEER_CLIENT && p->client && !p->conn->closed &&
+            p->client->follow_job == job_id) {
+            conn_send_wb(p->conn, MSG_S_LOG_END, &b);
+            p->client->follow_job = 0;
+        }
+    }
+    wb_free(&b);
 }

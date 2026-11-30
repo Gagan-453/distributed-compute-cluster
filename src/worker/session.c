@@ -190,6 +190,10 @@ static void handle_sched_msg(msg_t *m)
             log_line("Malformed ASSIGN");
             break;
         }
+        if (W.draining) {
+            log_line("Refusing ASSIGN for Job %u (draining)", job_id);
+            break;
+        }
         log_line("Job %u ASSIGNED (%s, file_mode=%u)", job_id, spec.binary, file_mode);
 
         job_slot_t *s = slot_alloc(job_id);
