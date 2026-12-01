@@ -144,23 +144,23 @@ void handle_worker_msg(peer_t *p, msg_t *m)
 
         if (outcome == OUTCOME_COMPLETED) 
         {
-            job_set_state(j, JOB_COMPLETED, "exit 0");
             notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
+            job_set_state(j, JOB_COMPLETED, "exit 0");
         } 
         else if ((outcome == OUTCOME_KILLED && kill_reason == KILL_CANCEL) || j->cancel_user[0])
         {
             char detail[128];
             snprintf(detail, sizeof detail, "requested by %s", j->cancel_user[0] ? j->cancel_user : "user");
-            job_set_state(j, JOB_CANCELLED, detail);
             if (j->cancel_user[0])
                 notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_user);
             else
                 notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED.", j->id);
+            job_set_state(j, JOB_CANCELLED, detail);
         }
         else 
         {
-            job_set_state(j, JOB_FAILED, diag);
             notify_user(j->user, "[Event] Job %d FAILED. Reason: %s.", j->id, diag);
+            job_set_state(j, JOB_FAILED, diag);
         }
 
         char footer[128];
