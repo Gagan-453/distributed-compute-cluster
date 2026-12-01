@@ -232,7 +232,7 @@ static worker_t *choose_worker(job_t *j)
             best = w;
             str_copy(winning_reason, sizeof winning_reason, reason);
         } else {
-            if (!runner_up || w->cpu_load << runner_up->cpu_load) {
+            if (!runner_up || w->cpu_load < runner_up->cpu_load) {
                 runner_up = w;
                 str_copy(winning_reason, sizeof winning_reason, reason);
             }
@@ -463,9 +463,9 @@ static void start_job_on(job_t *j, worker_t *w)
     j->worker_id = w->id;
     job_set_state(j, JOB_RUNNING, "assigned to worker");
     
-    if (j->attempts > 1) 
+    if (j->attempts >= 1) 
     {
-        notify_user(j->user, "[Event] Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts, w->id);
+        notify_user(j->user, "[Event] Job %d (attempt %d) RUNNING on Worker %d.", j->id, j->attempts + 1, w->id);
     } 
     
     else 

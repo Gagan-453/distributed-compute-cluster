@@ -104,7 +104,8 @@ void workers_check_heartbeats(int64_t now)
         worker_t *w = g.workers[i];
         if (w->state == W_DEAD) continue;
 
-        int missed = (int)((now - w->last_hb_ms) / HEARTBEAT_INTERVAL_MS);
+        int64_t diff = now - w->last_hb_ms - 500;
+        int missed = (diff > 0) ? (int)((diff) / HEARTBEAT_INTERVAL_MS) : 0;
         w->missed = missed;
 
         // Step 2: Transition ALIVE -> SUSPECTED 
@@ -169,12 +170,9 @@ void workers_check_heartbeats(int64_t now)
 void worker_connection_lost(worker_t *w)
 {
     log_line("Worker %d connection closed", w->id);
-    if (w->state == W_DRAINING) {
-        worker_set_state(w, W_DEAD, "drained cleanly");
-    }
 
     // Scenario A: Clean Exit
-    if (w->state == W_DRAINING) 
+    if (w->state == W_DRAINING && w->njobs == 0) 
     {
         worker_set_state(w, W_DEAD, "drain complete");
         return;

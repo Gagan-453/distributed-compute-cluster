@@ -121,6 +121,11 @@ void handle_worker_msg(peer_t *p, msg_t *m)
             break;
         }
 
+        if (j->worker_id != w->id) 
+        {
+            break;
+        }
+
         if (j->state != JOB_RUNNING) 
         {
             log_line("WARNING: Worker %d reported Job %u done, but job is in state %s",
