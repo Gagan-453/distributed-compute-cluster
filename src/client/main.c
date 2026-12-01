@@ -262,7 +262,14 @@ static int client_reconnect(void)
     C.awaiting = 0;
     C.following = 0;
 
-    if (connect_scheduler() < 0) {
+    /* The scheduler may just be restarting: retry (rediscovery each time) before giving up. */
+    int connected = 0;
+    for (int attempt = 0; attempt < 5 && !connected; attempt++) {
+        if (attempt > 0)
+            sleep(2);
+        connected = (connect_scheduler() == 0);
+    }
+    if (!connected) {
         fprintf(stderr, "[Client] Reconnect failed: scheduler unreachable.\n");
         return -1;
     }

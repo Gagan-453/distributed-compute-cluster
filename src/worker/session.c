@@ -190,10 +190,11 @@ static void handle_sched_msg(msg_t *m)
             log_line("Malformed ASSIGN");
             break;
         }
-        if (W.draining) {
-            log_line("Refusing ASSIGN for Job %u (draining)", job_id);
-            break;
-        }
+        /* A job sent just before the scheduler processed our drain request is
+         * already marked RUNNING here, so run it instead of dropping it
+         * (refusing would leave it RUNNING forever); the drain waits for it. */
+        if (W.draining)
+            log_line("Job %u was assigned before the drain took effect; running it", job_id);
         log_line("Job %u ASSIGNED (%s, file_mode=%u)", job_id, spec.binary, file_mode);
 
         job_slot_t *s = slot_alloc(job_id);
