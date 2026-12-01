@@ -55,8 +55,13 @@ typedef struct job {
 
     /* Section 10 */
     int          held_for_job;       /* != 0: preempted, waiting for that P1 job to start */
+    int          kill_ack_worker;    /* != 0: waiting for worker JOB_DONE after preempt kill */
+
+    /* Section 11 */
+    int          last_quota_skip_job; /* suppress duplicate skip logs across ticks */
 
     /* Section 14 */
+    int          migrating;          /* != 0: waiting for worker JOB_DONE(KILL_MIGRATE) */
     int          migrated_from;      /* worker id to avoid, 0 = none */
     uint8_t     *ckpt;
     uint32_t     ckpt_len;

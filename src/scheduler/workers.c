@@ -129,15 +129,33 @@ void workers_check_heartbeats(int64_t now)
         {
             worker_set_state(w, W_DEAD, "3 missed heartbeats");
             need_pass = 1;
+            w->cores_free = 0;
+            w->ram_free = 0;
+            w->gpu_free = 0;
             w->njobs = 0;
 
             for (int k = 0; k < g.njobs; k++) 
             {
                 job_t *j = g.jobs[k];
 
+                if (j->kill_ack_worker == w->id) {
+                    j->kill_ack_worker = 0;
+                }
+
                 if (j->worker_id == w->id && j->state == JOB_RUNNING) 
                 {
                     notify_user(j->user, "[Event] WARNING: Worker %d DEAD.", w->id);
+
+                    if (j->migrating)
+                    {
+                        j->migrating = 0;
+                        j->migrated_from = w->id;
+                        j->worker_id = -1;
+                        job_set_state(j, JOB_QUEUED, "migrated");
+                        notify_user(j->user, "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
+                                    j->id, w->id, j->ckpt_seq);
+                        continue;
+                    }
 
                     job_set_state(j, JOB_LOST, "worker DEAD");
 

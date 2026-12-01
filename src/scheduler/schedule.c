@@ -49,9 +49,12 @@ static void apply_aging(job_t **v, int n, int64_t now)
 
         int bonus = (int)(waited_sec / AGING_STEP_SEC);
         int new_eff = (int)job->spec.prio - bonus;
+        if (new_eff < 1) new_eff = 1;
 
-        if (new_eff < 1) job->eff_prio = 1;
-        else job->eff_prio = new_eff;
+        if (new_eff < job->eff_prio) {
+            log_line("Job %d aged: priority %d -> %d", job->id, job->eff_prio, new_eff);
+            job->eff_prio = new_eff;
+        }
     }
 }
 
@@ -81,6 +84,9 @@ static int cmp_priority(const void *a, const void *b)
 
 static int held_by_preemption(const job_t *j)
 {
+    if (j->kill_ack_worker != 0)
+        return 1;
+
     if (j->held_for_job == 0) return 0;
 
     job_t *p1 = job_get(j->held_for_job);
@@ -123,6 +129,7 @@ static int skip_for_quota(const job_t *j, job_t **v, int n)
     uint32_t my_cores = user_running_cores(j->user);
     if (my_cores * 2 <= total_cluster_cores) 
     {
+        ((job_t *)j)->last_quota_skip_job = 0;
         return 0;
     }
 
@@ -135,11 +142,15 @@ static int skip_for_quota(const job_t *j, job_t **v, int n)
         uint32_t other_cores = user_running_cores(other_job->user);
         if (other_cores * 2 <= total_cluster_cores) 
         {
-            log_line("Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)", j->id, j->user, other_job->id, other_job->user);
+            if (j->last_quota_skip_job != other_job->id) {
+                log_line("Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)", j->id, j->user, other_job->id, other_job->user);
+                ((job_t *)j)->last_quota_skip_job = other_job->id;
+            }
             return 1;
         }
     }
 
+    ((job_t *)j)->last_quota_skip_job = 0;
     return 0;
 }
 
@@ -332,10 +343,12 @@ static int try_preempt(job_t *j)
 
             victim->worker_id = -1;
             victim->held_for_job = j->id;
+            victim->kill_ack_worker = w->id;
             job_set_state(victim, JOB_QUEUED, "preempted");
             notify_user(victim->user, "[Event] Job %d preempted, moved back to QUEUED.", victim->id);
         }
 
+        log_line("Job %d -> Worker %d (preempted %d job(s))", j->id, w->id, nvictims);
         start_job_on(j, w);
         return 1;
     }
