@@ -495,6 +495,11 @@ static void on_migrate(peer_t *p, msg_t *m)
         return;
     }
 
+    if (j->migrating) {
+        reply_error(p->conn, "job %u is already migrating", id);
+        return;
+    }
+
     worker_t *w = worker_get(j->worker_id);
     if (w && w->conn && !w->conn->closed) {
         wbuf_t b;
@@ -504,10 +509,11 @@ static void on_migrate(peer_t *p, msg_t *m)
         conn_send_wb(w->conn, MSG_S_KILL, &b);
         wb_free(&b);
 
-        w->cores_free += j->spec.cores;
-        w->ram_free   += j->spec.ram_mb;
-        w->gpu_free   += j->spec.gpu;
-        if (w->njobs > 0) w->njobs--;
+        j->migrating = 1;
+        log_line("Job %d migration initiated off Worker %d", j->id, w->id);
+        reply_text(p->conn, "Migrating Job %u off Worker %d. It will resume from checkpoint #%d.",
+                   j->id, w->id, j->ckpt_seq);
+        return;
     }
 
     j->migrated_from = w ? w->id : 0;

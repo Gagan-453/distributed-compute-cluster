@@ -48,7 +48,8 @@ static void on_heartbeat(worker_t *w, msg_t *m)
     rbuf_t r;
     rb_init(&r, m->data, m->len);
     w->cpu_load = rb_u32(&r);
-    w->njobs = rb_u32(&r);   /* TODO: decide whether you trust this or your own count */
+    uint32_t reported_njobs = rb_u32(&r);
+    (void)reported_njobs; /* scheduler maintains authoritative w->njobs */
     uint32_t n = rb_u32(&r);
     for (uint32_t i = 0; i < n && !r.err; i++) {
         uint32_t job_id = rb_u32(&r);
@@ -121,6 +122,13 @@ void handle_worker_msg(peer_t *p, msg_t *m)
             break;
         }
 
+        if (j->kill_ack_worker == w->id)
+        {
+            j->kill_ack_worker = 0;
+            sched_request_pass();
+            break;
+        }
+
         if (j->worker_id != w->id) 
         {
             break;
@@ -142,13 +150,9 @@ void handle_worker_msg(peer_t *p, msg_t *m)
         j->peak_rss_kb = peak_rss;
         str_copy(j->reason, sizeof j->reason, diag);
 
-        if (outcome == OUTCOME_COMPLETED) 
+        if ((outcome == OUTCOME_KILLED && kill_reason == KILL_CANCEL) || j->cancel_user[0])
         {
-            notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
-            job_set_state(j, JOB_COMPLETED, "exit 0");
-        } 
-        else if ((outcome == OUTCOME_KILLED && kill_reason == KILL_CANCEL) || j->cancel_user[0])
-        {
+            j->migrating = 0;
             char detail[128];
             snprintf(detail, sizeof detail, "requested by %s", j->cancel_user[0] ? j->cancel_user : "user");
             if (j->cancel_user[0])
@@ -156,16 +160,35 @@ void handle_worker_msg(peer_t *p, msg_t *m)
             else
                 notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED.", j->id);
             job_set_state(j, JOB_CANCELLED, detail);
+            char footer[128];
+            snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
+            notify_log_end(j->id, footer);
         }
+        else if (j->migrating || (outcome == OUTCOME_KILLED && kill_reason == KILL_MIGRATE))
+        {
+            j->migrating = 0;
+            j->migrated_from = w->id;
+            j->worker_id = -1;
+            job_set_state(j, JOB_QUEUED, "migrated");
+            notify_user(j->user, "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
+                        j->id, w->id, j->ckpt_seq);
+        }
+        else if (outcome == OUTCOME_COMPLETED) 
+        {
+            notify_user(j->user, "[Event] Job %d COMPLETED successfully.", j->id);
+            job_set_state(j, JOB_COMPLETED, "exit 0");
+            char footer[128];
+            snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
+            notify_log_end(j->id, footer);
+        } 
         else 
         {
             notify_user(j->user, "[Event] Job %d FAILED. Reason: %s.", j->id, diag);
             job_set_state(j, JOB_FAILED, diag);
+            char footer[128];
+            snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
+            notify_log_end(j->id, footer);
         }
-
-        char footer[128];
-        snprintf(footer, sizeof footer, "-- Job %u finished --", j->id);
-        notify_log_end(j->id, footer);
 
         sched_request_pass();
         break;
