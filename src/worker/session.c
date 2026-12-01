@@ -477,8 +477,12 @@ int worker_session(void)
         }
 
         int64_t now = now_ms();
-        runner_reap();                     /* waitpid(WNOHANG) for every job */
+        int reaped = runner_reap();        /* waitpid(WNOHANG) for every job */
         runner_enforce_limits(now);        /* wall-clock deadline, macOS RSS, migrate SIGKILL */
+        if (reaped) {
+            checkpoint_poll();             /* capture any final checkpoint on exit */
+            runner_poll_output();          /* flush output & report JOB_DONE right away */
+        }
         if (now >= next_poll) {
             next_poll = now + OUTPUT_POLL_MS;
             runner_poll_output();          /* 5B: ship new output, finish done jobs */

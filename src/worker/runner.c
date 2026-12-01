@@ -191,6 +191,8 @@ int runner_start(job_slot_t *s, const char *cached_binary)
     const char *base = strrchr(s->spec.binary, '/');
     base = base ? base + 1 : s->spec.binary;
 
+    rm_job_dir(s->dir);
+
     if (checkpoint_install(s) < 0)
         return -1;
 
@@ -310,8 +312,9 @@ int runner_start(job_slot_t *s, const char *cached_binary)
 
 /* ---------------- watching ---------------- */
 
-void runner_reap(void)
+int runner_reap(void)
 {
+    int reaped = 0;
     for (int i = 0; i < MAX_LOCAL_JOBS; i++) {
         job_slot_t *s = &W.jobs[i];
         if (!s->used || !s->pid || s->exited)
@@ -321,8 +324,10 @@ void runner_reap(void)
         if (r == s->pid) {
             s->exited = 1;
             s->wstatus = st;
+            reaped = 1;
         }
     }
+    return reaped;
 }
 
 void runner_enforce_limits(int64_t now)

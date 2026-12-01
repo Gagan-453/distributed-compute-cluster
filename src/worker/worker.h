@@ -70,7 +70,7 @@ job_slot_t *slot_find(uint32_t job_id);
 void        slot_release(job_slot_t *s);
 int         slots_active(void);
 int         runner_start(job_slot_t *s, const char *cached_binary);
-void        runner_reap(void);
+int         runner_reap(void);
 void        runner_enforce_limits(int64_t now);
 void        runner_poll_output(void);
 void        runner_kill(job_slot_t *s, int reason);
