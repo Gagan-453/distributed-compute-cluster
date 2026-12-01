@@ -138,6 +138,8 @@ static int skip_for_quota(const job_t *j, job_t **v, int n)
         job_t *other_job = v[k];
 
         if (strcmp(other_job->user, j->user) == 0) continue;
+        /* v was collected before the pass; skip jobs already started/cancelled since */
+        if (other_job->state != JOB_QUEUED) continue;
 
         uint32_t other_cores = user_running_cores(other_job->user);
         if (other_cores * 2 <= total_cluster_cores) 

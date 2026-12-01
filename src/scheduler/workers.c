@@ -125,10 +125,15 @@ void workers_check_heartbeats(int64_t now)
         }
 
         // Step 3: Transition SUSPECTED -> DEAD
-        else if (w->state == W_SUSPECTED && missed >= DEAD_AFTER_MISSES) 
+        /* A DRAINING worker that dies must be rescued too, otherwise its jobs stay RUNNING forever. */
+        else if ((w->state == W_SUSPECTED || w->state == W_DRAINING) && missed >= DEAD_AFTER_MISSES)
         {
             worker_set_state(w, W_DEAD, "3 missed heartbeats");
             need_pass = 1;
+            /* Hung but still connected: drop the connection so the worker
+             * notices, kills its stale jobs and registers again as a new worker. */
+            if (w->conn)
+                w->conn->closed = 1;
             w->cores_free = 0;
             w->ram_free = 0;
             w->gpu_free = 0;
@@ -146,14 +151,24 @@ void workers_check_heartbeats(int64_t now)
                 {
                     notify_user(j->user, "[Event] WARNING: Worker %d DEAD.", w->id);
 
+                    /* The user already asked to cancel it: honour that instead of re-running it. */
+                    if (j->cancel_user[0])
+                    {
+                        j->migrating = 0;
+                        j->worker_id = -1;
+                        job_set_state(j, JOB_CANCELLED, "requested by user, worker DEAD");
+                        notify_user(j->user, "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", j->id, j->cancel_user);
+                        notify_log_end(j->id, "-- Job cancelled --");
+                        continue;
+                    }
+
                     if (j->migrating)
                     {
                         j->migrating = 0;
                         j->migrated_from = w->id;
                         j->worker_id = -1;
                         job_set_state(j, JOB_QUEUED, "migrated");
-                        notify_user(j->user, "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
-                                    j->id, w->id, j->ckpt_seq);
+                        notify_user(j->user, "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.", j->id, w->id, j->ckpt_seq);
                         continue;
                     }
 
@@ -161,10 +176,13 @@ void workers_check_heartbeats(int64_t now)
 
                     j->attempts++;
 
-                    if (j->attempts >= MAX_JOB_ATTEMPTS) 
+                    if (j->attempts >= MAX_JOB_ATTEMPTS)
                     {
-                        job_set_state(j, JOB_FAILED_PERMANENT, "exceeded retry limit");
+                        j->worker_id = -1;
                         notify_user(j->user, "[Event] Job %d FAILED_PERMANENT.", j->id);
+                        job_set_state(j, JOB_FAILED_PERMANENT, "exceeded retry limit");
+                        /* release anyone following its logs */
+                        notify_log_end(j->id, "-- Job failed permanently --");
                     }
                     
                     else 
@@ -193,6 +211,7 @@ void worker_connection_lost(worker_t *w)
     if (w->state == W_DRAINING && w->njobs == 0) 
     {
         worker_set_state(w, W_DEAD, "drain complete");
+        w->conn = NULL;
         return;
     }
 

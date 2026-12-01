@@ -104,10 +104,11 @@ void job_set_state(job_t *j, job_state_t to, const char *detail)
 {
     job_state_t from = j->state;
     j->state = to;
-    if (to == JOB_QUEUED)
+    if (to == JOB_QUEUED) {
         j->queued_ms = now_ms();
-    log_line("Job %d %s -> %s%s%s%s", j->id, job_state_str(from), job_state_str(to),
-             detail ? " (" : "", detail ? detail : "", detail ? ")" : "");
+        j->eff_prio = (int)j->spec.prio;   /* aging restarts whenever it re-enters the queue */
+    }
+    log_line("Job %d %s -> %s%s%s%s", j->id, job_state_str(from), job_state_str(to), detail ? " (" : "", detail ? detail : "", detail ? ")" : "");
 
     /* Section 8: wake up or cascade-cancel dependent jobs */
     if (to == JOB_COMPLETED || to == JOB_FAILED || to == JOB_FAILED_PERMANENT || to == JOB_CANCELLED) {
