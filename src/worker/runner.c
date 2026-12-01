@@ -86,6 +86,9 @@ static int copy_file(const char *src, const char *dst, mode_t mode)
     int in = open(src, O_RDONLY);
     if (in < 0)
         return -1;
+
+    unlink(dst);
+    
     int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
     if (out < 0) {
         close(in);
