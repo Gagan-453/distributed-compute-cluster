@@ -6,6 +6,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Warn each owner of a RUNNING job on this worker once, not once per job. */
+static void warn_job_owners(const worker_t *w, const char *what)
+{
+    const char *seen[256];
+    int ns = 0;
+    for (int k = 0; k < g.njobs; k++) {
+        job_t *j = g.jobs[k];
+        if (j->worker_id != w->id || j->state != JOB_RUNNING)
+            continue;
+        int dup = 0;
+        for (int s = 0; s < ns; s++)
+            if (!strcmp(seen[s], j->user)) { dup = 1; break; }
+        if (dup)
+            continue;
+        if (ns < 256)
+            seen[ns++] = j->user;
+        notify_user(j->user, "[Event] WARNING: Worker %d %s.", w->id, what);
+    }
+}
+
 worker_t *worker_create(conn_t *c, const char *addr, uint32_t cores, uint32_t ram, uint32_t gpu)
 {
     if (g.nworkers == g.cap_workers) {
@@ -46,10 +66,6 @@ void worker_set_state(worker_t *w, worker_state_t to, const char *why)
     log_line("Worker %d %s -> %s%s%s%s", w->id, worker_state_str(w->state), worker_state_str(to),
              why ? " (" : "", why ? why : "", why ? ")" : "");
     w->state = to;
-    /* TODO(S3 events): warn the owners of jobs running on this worker
-     *   ("[Event] WARNING: Worker 1001 SUSPECTED (missed heartbeat).").
-     * TODO(S4C): on DEAD, rescue its jobs: RUNNING -> LOST -> QUEUED, or
-     *   FAILED_PERMANENT once MAX_JOB_ATTEMPTS is used up. */
 }
 
 /* ---- Section 13: which binaries each worker has cached ---- */
@@ -112,16 +128,7 @@ void workers_check_heartbeats(int64_t now)
         if (w->state == W_ALIVE && missed >= SUSPECT_AFTER_MISSES) 
         {
             worker_set_state(w, W_SUSPECTED, "missed heartbeat");
-
-            for (int k = 0; k < g.njobs; k++) 
-            {
-                job_t *j = g.jobs[k];
-
-                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
-                {
-                    notify_user(j->user, "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
-                }
-            }
+            warn_job_owners(w, "SUSPECTED (missed heartbeat)");
         }
 
         // Step 3: Transition SUSPECTED -> DEAD
@@ -138,6 +145,7 @@ void workers_check_heartbeats(int64_t now)
             w->ram_free = 0;
             w->gpu_free = 0;
             w->njobs = 0;
+            warn_job_owners(w, "DEAD");
 
             for (int k = 0; k < g.njobs; k++) 
             {
@@ -149,8 +157,6 @@ void workers_check_heartbeats(int64_t now)
 
                 if (j->worker_id == w->id && j->state == JOB_RUNNING) 
                 {
-                    notify_user(j->user, "[Event] WARNING: Worker %d DEAD.", w->id);
-
                     /* The user already asked to cancel it: honour that instead of re-running it. */
                     if (j->cancel_user[0])
                     {
@@ -221,15 +227,7 @@ void worker_connection_lost(worker_t *w)
         if (w->state == W_ALIVE) 
         {
             worker_set_state(w, W_SUSPECTED, "connection closed unexpectedly");
-
-            for (int k = 0; k < g.njobs; k++) 
-            {
-                job_t *j = g.jobs[k];
-                if (j->worker_id == w->id && j->state == JOB_RUNNING) 
-                {
-                    notify_user(j->user, "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
-                }
-            }
+            warn_job_owners(w, "SUSPECTED (connection lost)");
         }
 
         w->last_hb_ms = now_ms() - (DEAD_AFTER_MISSES * HEARTBEAT_INTERVAL_MS);

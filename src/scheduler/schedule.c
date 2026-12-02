@@ -1,7 +1,7 @@
 /*
  * schedule.c — the scheduling pass (Section 4B + "Order of Scheduling
  * Decisions"). The control flow below already follows the spec's order;
- * fill in the TODO helpers. Don't reorder the steps.
+ * Don't reorder the steps.
  *
  *   before any job:  QUEUED only -> aging (PRIORITY) -> sort
  *   per job:         hold? -> quota? -> match -> choose -> (no match:
@@ -253,12 +253,14 @@ static worker_t *choose_worker(job_t *j)
     }
 
     if (best) {
-        if (runner_up && winning_reason[0]) {
+        if (runner_up)
             log_line("Job %d -> Worker %d (chosen over %d: %s)",
-                     j->id, best->id, runner_up->id, winning_reason);
-        } else {
-            log_line("Job %d -> Worker %d (CPU %u%%)", j->id, best->id, best->cpu_load);
-        }
+                     j->id, best->id, runner_up->id,
+                     winning_reason[0] ? winning_reason
+                                       : "tie on idle/cache/CPU/jobs, earlier registered");
+        else
+            log_line("Job %d -> Worker %d (only qualifying worker, CPU %u%%)",
+                     j->id, best->id, best->cpu_load);
         return best;
     }
 
@@ -279,7 +281,7 @@ static int cmp_victim(const void *a, const void *b)
 
 static int try_preempt(job_t *j)
 {
-    if (j->eff_prio != 1) return 0;
+    if (j->spec.prio != 1) return 0;   /* submitted P1 only; aging doesn't grant preemption */
 
     for (int i = 0; i < g.nworkers; i++) 
     {
@@ -520,7 +522,7 @@ void schedule_pass(void)
             continue;
         }
 
-        if (j->eff_prio == 1 && try_preempt(j))
+        if (j->spec.prio == 1 && try_preempt(j))
             continue;
         if (g.algo == ALGO_FIFO)
             break;                            /* oldest job blocks the rest */
